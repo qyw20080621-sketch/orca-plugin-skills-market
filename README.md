@@ -13,6 +13,12 @@ The plugin is two halves joined by one contract:
   listens for `skills.changed`.
 - `src/protocol.ts` types both sides: every request, every result, every panel event.
 
+## Install
+
+```sh
+orca plugin install qyw20080621-sketch/orca-plugin-skills-market
+```
+
 ## Features
 
 ### Bilingual header
