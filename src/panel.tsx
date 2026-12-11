@@ -1,4 +1,3 @@
-// No build step: Orca strips the types and compiles the JSX when the panel loads.
 import {
   atom,
   Badge,
@@ -10,45 +9,84 @@ import {
   set,
   Stack,
   Text,
-  update,
   type PanelContext
 } from 'orca'
+import type { SkillsState } from './protocol'
 
-/** What the worker last reported; null until it answers. */
-const total = atom<number | null>(null)
-/** A keyed atom: `persist: 'plugin'` keeps it across panel runs. */
-const step = atom('step', 1, { persist: 'plugin' })
+const marketState = atom<SkillsState | null>(null)
+const loadError = atom<string | null>(null)
+const loading = atom<boolean>(false)
 
-async function add(): Promise<void> {
-  // Typed by src/protocol.ts; starts the worker if it is not running.
-  const answer = await plugin.request('counter.add', { by: read(step) })
-  set(total, answer.total)
+async function refreshState(): Promise<void> {
+  set(loading, true)
+  set(loadError, null)
+  try {
+    const next = await plugin.request('skills.refresh')
+    set(marketState, next)
+  } catch (err) {
+    set(loadError, (err as Error)?.message || 'Failed to load skills state')
+  } finally {
+    set(loading, false)
+  }
 }
 
-/** Runs once before the first render; what it pushes to `subscriptions` ends with the panel. */
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('counter.changed', (payload) => set(total, payload.total)))
-  void plugin.request('counter.get').then((answer) => set(total, answer.total))
+  ctx.subscriptions.push(
+    plugin.on('skills.changed', () => {
+      void refreshState()
+    })
+  )
+  void plugin
+    .request('skills.getState')
+    .then((next) => {
+      set(marketState, next)
+      set(loadError, null)
+    })
+    .catch((err) => {
+      set(loadError, (err as Error)?.message || 'Failed to load skills state')
+    })
 }
 
 export default function Panel() {
-  const value = read(total)
-  const by = read(step)
+  const state = read(marketState)
+  const err = read(loadError)
+  const isLoading = read(loading)
+
+  const globalCount = state ? state.skills.filter((s) => s.scope === 'global').length : 0
+  const projectCount = state ? state.skills.filter((s) => s.scope === 'project').length : 0
+  const backupCount = state ? state.backups.length : 0
+
   return (
     <Stack gap="md">
       <Row justify="between">
-        <Heading>Counter</Heading>
-        <Badge tone="accent">{value === null ? '-' : value}</Badge>
+        <Heading>Skills Market</Heading>
+        <Badge tone="accent">{state ? `${state.skills.length} skills` : '-'}</Badge>
       </Row>
       <Row gap="xs">
-        <Button onPress={add}>Add {by}</Button>
-        <Button variant="ghost" onPress={() => update(step, (n) => (n === 1 ? 10 : 1))}>
-          Step {by === 1 ? 10 : 1}
+        <Button disabled={isLoading} onPress={refreshState}>
+          {isLoading ? 'Refreshing...' : 'Refresh'}
         </Button>
       </Row>
-      <Text muted size="xs">
-        src/worker.ts keeps the total in storage. Edit either file and save: Orca reloads it.
-      </Text>
+      {err ? (
+        <Text tone="danger" size="xs">
+          {err}
+        </Text>
+      ) : null}
+      {state ? (
+        <Stack gap="xs">
+          <Text size="sm">
+            Workspace: {state.workspace.status}
+            {state.workspace.displayName ? ` (${state.workspace.displayName})` : ''}
+          </Text>
+          <Text muted size="xs">
+            Global: {globalCount} · Project: {projectCount} · Backups: {backupCount}
+          </Text>
+        </Stack>
+      ) : (
+        <Text muted size="xs">
+          Loading dual-scope skills inventory...
+        </Text>
+      )}
     </Stack>
   )
 }

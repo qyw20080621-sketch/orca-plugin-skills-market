@@ -1,23 +1,72 @@
-// The plugin's own worker. Orca starts it on the panel's first plugin.request and transpiles
-// this file when it loads: no build step. A save restarts it and drops its in-memory state, so
-// the total lives in orca.storage (the storage:own capability).
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { Disposable, OrcaWorkerApi } from 'orca/worker'
+// Side-effect-free type import so `orca/worker` and `orca` merge `PluginRequests` & `PluginPanelEvents`.
+import './protocol.ts'
+import { SkillsEngine, type SkillsEngineDeps } from './core/engine.ts'
 
-const TOTAL = 'total'
+let activeEngine: SkillsEngine | null = null
+let activeDisposables: Disposable[] = []
+let testDepsOverrides: Partial<SkillsEngineDeps> | null = null
 
-async function storedTotal(orca: OrcaWorkerApi): Promise<number> {
-  const value = await orca.storage.get(TOTAL)
-  return typeof value === 'number' ? value : 0
+export function setWorkerTestDeps(overrides: Partial<SkillsEngineDeps> | null): void {
+  testDepsOverrides = overrides
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  orca.panels.handle('counter.get', async () => ({ total: await storedTotal(orca) }))
-
-  orca.panels.handle('counter.add', async ({ by }) => {
-    const total = (await storedTotal(orca)) + by
-    await orca.storage.set(TOTAL, total)
-    // Every open panel hears it, so a second panel stays in step.
-    orca.panels.post('counter.changed', { total })
-    return { total }
+  const engine = new SkillsEngine({
+    storage: orca.storage,
+    getWorkspaceContext: () => orca.host.call('workspace.readContext'),
+    listWorkspaces: async () => {
+      if (!orca.host.has('workspace.list')) {
+        return []
+      }
+      const res = await orca.host.call('workspace.list')
+      return res.workspaces
+    },
+    onChange: (reason) => {
+      orca.panels.post('skills.changed', { reason })
+    },
+    log: (message) => orca.log(message),
+    ...testDepsOverrides
   })
+
+  let seenInitialWorkspaceEvent = false
+  activeEngine = engine
+  activeDisposables = [
+    orca.panels.handle('skills.getState', () => engine.getState()),
+    orca.panels.handle('skills.refresh', () => engine.refresh()),
+    orca.panels.handle('skills.search', (input) => engine.search(input)),
+    orca.panels.handle('skills.previewSource', (input) => engine.previewSource(input)),
+    orca.panels.handle('skills.readContent', (input) => engine.readContent(input)),
+    orca.panels.handle('skills.planInstall', (input) => engine.planInstall(input)),
+    orca.panels.handle('skills.install', (input) => engine.install(input)),
+    orca.panels.handle('skills.sync', (input) => engine.sync(input)),
+    orca.panels.handle('skills.uninstall', (input) => engine.uninstall(input)),
+    orca.panels.handle('skills.update', (input) => engine.update(input)),
+    orca.panels.handle('skills.listBackups', () => engine.listBackups()),
+    orca.panels.handle('skills.restoreBackup', (input) => engine.restoreBackup(input)),
+    orca.panels.handle('skills.deleteBackup', (input) => engine.deleteBackup(input)),
+    orca.panels.handle('skills.saveSettings', (input) => engine.saveSettings(input)),
+    orca.events.on('workspace.changed', () => {
+      if (!seenInitialWorkspaceEvent) {
+        seenInitialWorkspaceEvent = true
+        return
+      }
+      engine.notifyWorkspaceChanged()
+    })
+  ]
+}
+
+export async function deactivate(): Promise<void> {
+  for (const d of activeDisposables) {
+    try {
+      d.dispose()
+    } catch {
+      // Ignore cleanup errors on shutdown
+    }
+  }
+  activeDisposables = []
+  if (activeEngine) {
+    await activeEngine.dispose()
+    activeEngine = null
+  }
 }

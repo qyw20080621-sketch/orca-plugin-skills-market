@@ -1,0 +1,697 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import type { DataChange, Disposable, JsonValue, StorageApi } from 'orca'
+import { afterEach, assert, beforeEach, describe, test } from 'orca/testing'
+import type { FocusedWorkspaceContext, WorkspaceRow } from './agents.ts'
+import { SkillsEngine } from './engine.ts'
+import { parseSkillMarkdown } from './frontmatter.ts'
+import { hashSkillDirectory, validateFolderName } from './fs-safe.ts'
+import { type FetchLike } from './sources.ts'
+
+function createMemoryStorage(initial?: Record<string, JsonValue>): StorageApi {
+  const map = new Map<string, JsonValue>(Object.entries(initial ?? {}))
+  const listeners = new Set<(change: DataChange) => void>()
+
+  const notify = (key: string) => {
+    for (const l of listeners) l({ key })
+  }
+
+  return {
+    async get(key) {
+      return map.has(key) ? structuredClone(map.get(key)!) : null
+    },
+    async set(key, value) {
+      map.set(key, structuredClone(value))
+      notify(key)
+    },
+    async delete(key) {
+      map.delete(key)
+      notify(key)
+    },
+    async keys() {
+      return Array.from(map.keys())
+    },
+    onDidChange(listener): Disposable {
+      listeners.add(listener)
+      return { dispose: () => listeners.delete(listener) }
+    }
+  }
+}
+
+async function writeSkillDir(
+  dir: string,
+  skillMd: string,
+  extraFiles?: Record<string, string | Buffer>
+): Promise<void> {
+  await fs.mkdir(dir, { recursive: true })
+  await fs.writeFile(path.join(dir, 'SKILL.md'), skillMd, 'utf8')
+  if (extraFiles) {
+    for (const [rel, content] of Object.entries(extraFiles)) {
+      const target = path.join(dir, ...rel.split('/'))
+      await fs.mkdir(path.dirname(target), { recursive: true })
+      await fs.writeFile(target, content)
+    }
+  }
+}
+
+describe('frontmatter & fs-safe', () => {
+  test('parses valid YAML frontmatter, handles BOM and malformed YAML gracefully', () => {
+    const parsed = parseSkillMarkdown(
+      '\uFEFF---\nname: my-skill\ndescription: Does cool things\nmetadata:\n  version: 2\n---\n# Hello\nBody text\n'
+    )
+    assert.equal(parsed.name, 'my-skill')
+    assert.equal(parsed.description, 'Does cool things')
+    assert.deepEqual(parsed.frontmatter.metadata, { version: 2 })
+    assert.match(parsed.body, /# Hello/)
+
+    const malformed = parseSkillMarkdown('---\nname: [unclosed\n---\nFallback body')
+    assert.equal(malformed.name, null)
+    assert.equal(malformed.description, '')
+    assert.deepEqual(malformed.frontmatter, {})
+
+    const noFm = parseSkillMarkdown('# Plain markdown skill')
+    assert.equal(noFm.name, null)
+    assert.equal(noFm.body, '# Plain markdown skill')
+  })
+
+  test('validateFolderName rejects traversal, separators, system, and prototype keys', () => {
+    const badNames = [
+      '',
+      '.',
+      '..',
+      '.system',
+      '../evil',
+      'a/b',
+      'a\\b',
+      'c:foo',
+      'bad\0name',
+      'bad\nname',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'CON',
+      'trail.',
+      ' lead'
+    ]
+    for (const bad of badNames) {
+      assert.throws(() => validateFolderName(bad))
+    }
+    assert.equal(validateFolderName('valid-skill_1.0'), 'valid-skill_1.0')
+  })
+
+  test('hashSkillDirectory ignores .git and rejects escaping symlinks', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'skills-hash-'))
+    try {
+      const skillA = path.join(tmp, 'skill-a')
+      await writeSkillDir(skillA, '---\nname: a\n---\nhello', {
+        'scripts/run.sh': 'echo hi\n',
+        '.git/HEAD': 'ref: refs/heads/main\n'
+      })
+      const h1 = await hashSkillDirectory(skillA)
+      assert.equal(h1.filesCount, 2)
+
+      // Changing .git should not change content hash
+      await fs.writeFile(path.join(skillA, '.git', 'HEAD'), 'ref: refs/heads/dev\n')
+      const h2 = await hashSkillDirectory(skillA)
+      assert.equal(h1.hash, h2.hash)
+
+      // Symlink escaping skill root should be rejected (if platform permits symlinks)
+      const outside = path.join(tmp, 'secret.txt')
+      await fs.writeFile(outside, 'secret')
+      try {
+        await fs.symlink(outside, path.join(skillA, 'leak.txt'))
+        await assert.rejects(() => hashSkillDirectory(skillA), /escapes skill root/i)
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code
+        // Windows without Developer Mode may forbid creating symlinks with EPERM
+        if (code !== 'EPERM' && code !== 'EACCES') {
+          throw err
+        }
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('SkillsEngine isolated lifecycle', () => {
+  let tmpRoot: string
+  let homeDir: string
+  let workspaceDir: string
+  let stageDir: string
+  let codexHome: string
+  let claudeDir: string
+  let xdgConfig: string
+  let storage: StorageApi
+  let workspaceCtx: FocusedWorkspaceContext | null
+  let workspaceRows: WorkspaceRow[]
+  let changes: string[]
+  let engine: SkillsEngine
+
+  beforeEach(async () => {
+    tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'skills-engine-'))
+    homeDir = path.join(tmpRoot, 'home')
+    workspaceDir = path.join(tmpRoot, 'project-alpha')
+    stageDir = path.join(tmpRoot, 'stage')
+    codexHome = path.join(tmpRoot, 'custom-codex')
+    claudeDir = path.join(tmpRoot, 'custom-claude')
+    xdgConfig = path.join(tmpRoot, 'custom-xdg')
+
+    await fs.mkdir(homeDir, { recursive: true })
+    await fs.mkdir(workspaceDir, { recursive: true })
+
+    storage = createMemoryStorage()
+    workspaceCtx = {
+      workspaceId: 'ws-1',
+      branch: 'main',
+      displayName: 'project-alpha'
+    }
+    workspaceRows = [
+      {
+        id: 'ws-1',
+        kind: 'worktree',
+        name: 'project-alpha',
+        path: workspaceDir,
+        branch: 'main',
+        hostId: 'local'
+      }
+    ]
+    changes = []
+
+    engine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      onChange: (reason) => changes.push(reason),
+      homeDir,
+      env: {
+        CODEX_HOME: codexHome,
+        CLAUDE_CONFIG_DIR: claudeDir,
+        XDG_CONFIG_HOME: xdgConfig
+      },
+      stageParentDir: stageDir
+    })
+  })
+
+  afterEach(async () => {
+    await engine.dispose()
+    await fs.rm(tmpRoot, { recursive: true, force: true })
+  })
+
+  test('scans global + project scopes, respects env overrides, and protects system skills', async () => {
+    await writeSkillDir(
+      path.join(homeDir, '.agents', 'skills', 'global-one'),
+      '---\nname: global-one\ndescription: Shared global\n---\nbody'
+    )
+    await writeSkillDir(
+      path.join(codexHome, 'skills', '.system', 'skill-creator'),
+      '---\nname: skill-creator\ndescription: Builtin codex\n---\nsystem'
+    )
+    await writeSkillDir(
+      path.join(homeDir, '.cursor', 'skills-cursor', 'cursor-help'),
+      '---\nname: cursor-help\ndescription: Builtin cursor\n---\nsystem'
+    )
+    await writeSkillDir(
+      path.join(homeDir, '.gemini', 'antigravity', 'skills', 'legacy-ag'),
+      '---\nname: legacy-ag\ndescription: Legacy antigravity\n---\nold'
+    )
+    await fs.writeFile(path.join(workspaceDir, 'AGENTS.md'), '# Agents\n', 'utf8')
+    await writeSkillDir(
+      path.join(workspaceDir, 'skills', 'repo-bot'),
+      '---\nname: repo-bot\ndescription: Project bot skill\n---\nbot'
+    )
+    await writeSkillDir(
+      path.join(workspaceDir, '.claude', 'skills', 'proj-claude'),
+      '---\nname: proj-claude\ndescription: Project claude skill\n---\nclaude'
+    )
+
+    const state = await engine.getState()
+    assert.equal(state.workspace.status, 'ready')
+
+    const findSkill = (scope: 'global' | 'project', agentId: string, folder: string) =>
+      state.skills.find((s) => s.scope === scope && s.agentId === agentId && s.folder === folder)
+
+    assert.equal(findSkill('global', 'universal', 'global-one')?.origin, 'external')
+    const codexSys = findSkill('global', 'codex', 'skill-creator')
+    assert.equal(codexSys?.origin, 'system')
+    assert.equal(codexSys?.readOnly, true)
+
+    const cursorSys = findSkill('global', 'cursor', 'cursor-help')
+    assert.equal(cursorSys?.origin, 'system')
+    assert.equal(cursorSys?.readOnly, true)
+
+    const legacyAg = findSkill('global', 'antigravity', 'legacy-ag')
+    assert.equal(legacyAg?.readOnly, true)
+
+    const botSkill = findSkill('project', 'project', 'repo-bot')
+    assert.ok(botSkill?.tags.includes('bot-skills'))
+    assert.ok(findSkill('project', 'claude', 'proj-claude'))
+
+    // System skills cannot be uninstalled or updated
+    await assert.rejects(
+      () => engine.uninstall({ scope: 'global', agentId: 'codex', folder: 'skill-creator' }),
+      (err: unknown) => (err as { code?: string }).code === 'not_permitted'
+    )
+    await assert.rejects(
+      () => engine.update({ scope: 'global', agentId: 'cursor', folder: 'cursor-help' }),
+      (err: unknown) => (err as { code?: string }).code === 'not_permitted'
+    )
+  })
+
+  test('home, remote, and wsl workspaces disable project scope while keeping global scope working', async () => {
+    await writeSkillDir(
+      path.join(homeDir, '.agents', 'skills', 'home-global'),
+      '---\nname: home-global\ndescription: Always visible\n---\nhi'
+    )
+    await writeSkillDir(
+      path.join(workspaceDir, '.agents', 'skills', 'proj-only'),
+      '---\nname: proj-only\ndescription: Should hide when not ready\n---\nhi'
+    )
+
+    // Home workspace
+    workspaceRows = [
+      { id: 'ws-1', kind: 'folder', name: 'Home', path: homeDir, branch: null, hostId: 'local' }
+    ]
+    let state = await engine.getState()
+    assert.equal(state.workspace.status, 'home')
+    assert.equal(state.skills.some((s) => s.scope === 'global' && s.folder === 'home-global'), true)
+    assert.equal(state.skills.some((s) => s.scope === 'project'), false)
+
+    // Can still install globally when workspace is home!
+    const localSrc = path.join(tmpRoot, 'src-global-skill')
+    await writeSkillDir(localSrc, '---\nname: new-global\ndescription: Global install\n---\nv1')
+    const preview = await engine.previewSource({ input: localSrc })
+    const res = await engine.install({
+      previewId: preview.previewId,
+      selectedSkills: ['src-global-skill'],
+      targets: [{ scope: 'global', agentId: 'universal', folderName: 'new-global' }],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(res.results[0]?.status, 'installed')
+    assert.equal(res.state.skills.some((s) => s.scope === 'global' && s.folder === 'new-global'), true)
+
+    // Remote workspace
+    workspaceRows = [
+      { id: 'ws-1', kind: 'folder', name: 'Remote', path: '/srv/app', branch: 'main', hostId: 'ssh:box' }
+    ]
+    state = await engine.getState()
+    assert.equal(state.workspace.status, 'remote')
+    assert.equal(state.skills.some((s) => s.scope === 'project'), false)
+
+    // WSL workspace
+    workspaceRows = [
+      {
+        id: 'ws-1',
+        kind: 'folder',
+        name: 'WSL',
+        path: '\\\\wsl.localhost\\Ubuntu\\home\\dev\\app',
+        branch: 'main',
+        hostId: 'local'
+      }
+    ]
+    state = await engine.getState()
+    assert.equal(state.workspace.status, 'wsl')
+    assert.equal(state.skills.some((s) => s.scope === 'project'), false)
+  })
+
+  test('skills.sh search sorts by installs desc and flags installed skills', async () => {
+    await writeSkillDir(
+      path.join(homeDir, '.agents', 'skills', 'react-best'),
+      '---\nname: react-best\ndescription: Installed copy\n---\nv1'
+    )
+
+    const fetchFn: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      async json() {
+        return {
+          skills: [
+            { id: 'a/b/low', source: 'a/b', skillId: 'low', name: 'low', installs: 10 },
+            {
+              id: 'vercel-labs/agent-skills/react-best',
+              source: 'vercel-labs/agent-skills',
+              skillId: 'react-best',
+              name: 'react-best',
+              installs: 5000
+            },
+            { id: 'c/d/mid', source: 'c/d', skillId: 'mid', name: 'mid', installs: 250 }
+          ]
+        }
+      },
+      async arrayBuffer() {
+        return new ArrayBuffer(0)
+      }
+    })
+
+    const customEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      fetchFn
+    })
+
+    try {
+      const result = await customEngine.search({ query: 'react' })
+      assert.deepEqual(
+        result.skills.map((s) => s.skillId),
+        ['react-best', 'mid', 'low']
+      )
+      assert.equal(result.skills[0]?.installed, true)
+      assert.deepEqual(result.skills[0]?.installedScopes, ['global'])
+      assert.equal(result.skills[1]?.installed, false)
+    } finally {
+      await customEngine.dispose()
+    }
+  })
+
+  test('resolves well-known domain index.json and blocks path traversal in files list', async () => {
+    const mockFetch: FetchLike = async (url) => {
+      if (url === 'https://open.feishu.cn/.well-known/skills/index.json') {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {
+              skills: [
+                {
+                  name: 'feishu-doc',
+                  description: 'Feishu docs skill',
+                  files: ['SKILL.md', 'references/guide.md']
+                }
+              ]
+            }
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0)
+          }
+        }
+      }
+      if (url === 'https://open.feishu.cn/.well-known/skills/feishu-doc/SKILL.md') {
+        const buf = Buffer.from('---\nname: feishu-doc\ndescription: Feishu docs\n---\n# Feishu')
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {}
+          },
+          async arrayBuffer() {
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+          }
+        }
+      }
+      if (url === 'https://open.feishu.cn/.well-known/skills/feishu-doc/references/guide.md') {
+        const buf = Buffer.from('# Guide')
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {}
+          },
+          async arrayBuffer() {
+            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
+          }
+        }
+      }
+      if (url === 'https://evil.example/.well-known/skills/index.json') {
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          async json() {
+            return {
+              skills: [{ name: 'bad-skill', files: ['../../etc/passwd'] }]
+            }
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0)
+          }
+        }
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        async json() {
+          return {}
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0)
+        }
+      }
+    }
+
+    const wkEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      fetchFn: mockFetch
+    })
+
+    try {
+      const preview = await wkEngine.previewSource({ input: 'open.feishu.cn' })
+      assert.equal(preview.sourceKind, 'well-known')
+      assert.equal(preview.skills.length, 1)
+      assert.equal(preview.skills[0]?.filesCount, 2)
+
+      await assert.rejects(
+        () => wkEngine.previewSource({ input: 'evil.example' }),
+        (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+      )
+    } finally {
+      await wkEngine.dispose()
+    }
+  })
+
+  test('git owner/repo preview + conflict policies (skip/rename/overwrite) + sync + readContent', async () => {
+    const gitEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      onChange: (r) => changes.push(r),
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      execGit: async (args, opts) => {
+        assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0')
+        assert.equal(args[0], 'clone')
+        assert.equal(args[1], '--depth')
+        assert.equal(args[2], '1')
+        assert.equal(args[3], '--')
+        assert.equal(args[4], 'https://github.com/acme/agent-skills.git')
+        const destRepo = args[5]
+        await writeSkillDir(
+          path.join(destRepo, 'skills', 'code-review'),
+          '---\nname: code-review\ndescription: Upstream review\n---\n# Review v1',
+          { 'assets/logo.bin': Buffer.from([0, 1, 2, 3, 255]) }
+        )
+        return { stdout: '', stderr: '' }
+      }
+    })
+
+    try {
+      const preview = await gitEngine.previewSource({ input: 'acme/agent-skills' })
+      assert.equal(preview.sourceKind, 'github')
+      assert.equal(preview.resolvedSource, 'acme/agent-skills')
+      assert.equal(preview.skills[0]?.skillId, 'code-review')
+
+      // Install fresh
+      const firstInstall = await gitEngine.install({
+        previewId: preview.previewId,
+        selectedSkills: ['code-review'],
+        targets: [{ scope: 'global', agentId: 'universal' }],
+        conflictPolicy: 'overwrite'
+      })
+      assert.equal(firstInstall.results[0]?.status, 'installed')
+      assert.equal(changes.includes('install'), true)
+
+      // Plan skip / rename / overwrite
+      const planSkip = await gitEngine.planInstall({
+        previewId: preview.previewId,
+        selectedSkills: ['code-review'],
+        targets: [{ scope: 'global', agentId: 'universal' }],
+        conflictPolicy: 'skip'
+      })
+      assert.equal(planSkip.plans[0]?.action, 'skip')
+
+      const planRename = await gitEngine.planInstall({
+        previewId: preview.previewId,
+        selectedSkills: ['code-review'],
+        targets: [{ scope: 'global', agentId: 'universal' }],
+        conflictPolicy: 'rename'
+      })
+      assert.equal(planRename.plans[0]?.action, 'rename')
+      assert.equal(planRename.plans[0]?.resolvedFolder, 'code-review-2')
+
+      const renamedInstall = await gitEngine.install({
+        previewId: preview.previewId,
+        selectedSkills: ['code-review'],
+        targets: [{ scope: 'global', agentId: 'universal' }],
+        conflictPolicy: 'rename'
+      })
+      assert.equal(renamedInstall.results[0]?.status, 'renamed')
+      assert.equal(renamedInstall.results[0]?.folder, 'code-review-2')
+
+      // readContent works strictly on validated skill
+      const content = await gitEngine.readContent({
+        scope: 'global',
+        agentId: 'universal',
+        folder: 'code-review'
+      })
+      assert.equal(content.name, 'code-review')
+      assert.equal(content.files.length, 2)
+
+      // Sync to project claude + global codex
+      const syncRes = await gitEngine.sync({
+        from: { scope: 'global', agentId: 'universal', folder: 'code-review' },
+        targets: [
+          { scope: 'global', agentId: 'universal' }, // self -> skipped
+          { scope: 'project', agentId: 'claude' },
+          { scope: 'global', agentId: 'codex' }
+        ],
+        conflictPolicy: 'overwrite'
+      })
+      assert.equal(syncRes.results[0]?.status, 'skipped')
+      assert.equal(syncRes.results[1]?.status, 'installed')
+      assert.equal(syncRes.results[2]?.status, 'installed')
+    } finally {
+      await gitEngine.dispose()
+    }
+  })
+
+  test('drift detection, force uninstall, update, and byte-exact snapshot backup/restore', async () => {
+    let upstreamVersion = 1
+    const binaryBytes = crypto.randomBytes(64)
+
+    const customEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      onChange: (r) => changes.push(r),
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      execGit: async (args) => {
+        const destRepo = args[5]
+        await writeSkillDir(
+          path.join(destRepo, 'my-tool'),
+          `---\nname: my-tool\ndescription: v${upstreamVersion}\n---\n# Version ${upstreamVersion}`,
+          { 'bin/data.bin': binaryBytes }
+        )
+        return { stdout: '', stderr: '' }
+      }
+    })
+
+    try {
+      const preview = await customEngine.previewSource({ input: 'org/my-tool' })
+      await customEngine.install({
+        previewId: preview.previewId,
+        selectedSkills: ['my-tool'],
+        targets: [{ scope: 'project', agentId: 'claude' }],
+        conflictPolicy: 'overwrite'
+      })
+
+      const installedPath = path.join(workspaceDir, '.claude', 'skills', 'my-tool')
+      // Local edit causes drift ('modified')
+      await fs.writeFile(path.join(installedPath, 'SKILL.md'), '---\nname: my-tool\n---\nLOCAL EDIT')
+
+      const stateModified = await customEngine.getState()
+      const modSkill = stateModified.skills.find(
+        (s) => s.scope === 'project' && s.agentId === 'claude' && s.folder === 'my-tool'
+      )
+      assert.equal(modSkill?.origin, 'modified')
+
+      // Uninstall without force rejects with conflict
+      await assert.rejects(
+        () => customEngine.uninstall({ scope: 'project', agentId: 'claude', folder: 'my-tool' }),
+        (err: unknown) => (err as { code?: string }).code === 'conflict'
+      )
+
+      // Update without force rejects with conflict
+      await assert.rejects(
+        () => customEngine.update({ scope: 'project', agentId: 'claude', folder: 'my-tool' }),
+        (err: unknown) => (err as { code?: string }).code === 'conflict'
+      )
+
+      // Update with force creates backup and pulls v2
+      upstreamVersion = 2
+      const updRes = await customEngine.update({
+        scope: 'project',
+        agentId: 'claude',
+        folder: 'my-tool',
+        force: true
+      })
+      assert.equal(updRes.updated, true)
+      assert.equal(updRes.changed, true)
+      assert.ok(updRes.backupId)
+
+      // Updating again when unchanged returns changed: false
+      const updSame = await customEngine.update({
+        scope: 'project',
+        agentId: 'claude',
+        folder: 'my-tool'
+      })
+      assert.equal(updSame.updated, false)
+      assert.equal(updSame.changed, false)
+
+      // Uninstall with force creates snapshot and removes directory
+      const uninstRes = await customEngine.uninstall({
+        scope: 'project',
+        agentId: 'claude',
+        folder: 'my-tool',
+        force: true
+      })
+      assert.equal(uninstRes.removed, true)
+      assert.equal(uninstRes.state.skills.some((s) => s.folder === 'my-tool'), false)
+
+      // Restore the uninstall backup byte-for-byte
+      const restoreRes = await customEngine.restoreBackup({ backupId: uninstRes.backupId })
+      assert.equal(restoreRes.restored, true)
+      const restoredBin = await fs.readFile(path.join(installedPath, 'bin', 'data.bin'))
+      assert.equal(Buffer.compare(restoredBin, binaryBytes), 0)
+      const restoredMd = await fs.readFile(path.join(installedPath, 'SKILL.md'), 'utf8')
+      assert.match(restoredMd, /# Version 2/)
+
+      // Delete backup removes it from listing
+      const backupsBefore = (await customEngine.listBackups()).backups
+      assert.ok(backupsBefore.length >= 2)
+      const delRes = await customEngine.deleteBackup({ backupId: uninstRes.backupId })
+      assert.equal(delRes.deleted, true)
+      assert.equal(delRes.backups.some((b) => b.id === uninstRes.backupId), false)
+    } finally {
+      await customEngine.dispose()
+    }
+  })
+
+  test('local folder import supports tilde expansion and blocks self-overlap', async () => {
+    const tildeSkill = path.join(homeDir, 'custom-skills', 'local-pack')
+    await writeSkillDir(tildeSkill, '---\nname: local-pack\ndescription: Local\n---\nlocal')
+
+    const preview = await engine.previewSource({ input: '~/custom-skills/local-pack' })
+    assert.equal(preview.sourceKind, 'local')
+    assert.equal(preview.skills[0]?.skillId, 'local-pack')
+
+    // Local skill installed directly into ~/.agents/skills/self-skill cannot overwrite itself
+    const selfSkill = path.join(homeDir, '.agents', 'skills', 'self-skill')
+    await writeSkillDir(selfSkill, '---\nname: self-skill\n---\nself')
+    const selfPreview = await engine.previewSource({ input: selfSkill })
+    const selfInstall = await engine.install({
+      previewId: selfPreview.previewId,
+      selectedSkills: ['self-skill'],
+      targets: [{ scope: 'global', agentId: 'universal' }],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(selfInstall.results[0]?.status, 'blocked')
+  })
+})
