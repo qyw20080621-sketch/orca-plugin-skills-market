@@ -189,11 +189,16 @@ export function ScopePicker(props: {
   )
 }
 
+/** A compact cross-agent state hint, drawn beside an agent's label. */
+export type AgentHint = { suffix?: string; disabled?: boolean }
+
 export function AgentPicker(props: {
   agents: readonly AgentTargetInfo[]
   scope: SkillScope
   selected: readonly string[]
   onToggle: (agentId: string) => void
+  /** Optional per-agent suffix and lock; Discover and Agents keep passing none. */
+  agentHints?: Record<string, AgentHint>
 }) {
   const lang = useLang()
   return (
@@ -204,13 +209,15 @@ export function AgentPicker(props: {
       {props.agents.map((agent) => {
         const supported = agentSupportsScope(agent, props.scope)
         const path = props.scope === 'global' ? agent.globalRoot : agent.projectRoot
+        const hint = props.agentHints?.[agent.agentId]
+        const baseLabel = `${agent.label} (${agent.agentId})`
         return (
           <Checkbox
             key={`agent-${agent.agentId}`}
-            label={`${agent.label} (${agent.agentId})`}
+            label={hint?.suffix ? `${baseLabel} ${hint.suffix}` : baseLabel}
             description={supported ? path ?? undefined : tr(lang, 'agentUnavailable')}
             checked={props.selected.includes(agent.agentId)}
-            disabled={!supported}
+            disabled={!supported || hint?.disabled === true}
             onChange={() => props.onToggle(agent.agentId)}
           />
         )

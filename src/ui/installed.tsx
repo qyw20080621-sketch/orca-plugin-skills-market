@@ -1,4 +1,4 @@
-﻿import {
+import {
   Badge,
   Box,
   Button,
@@ -23,9 +23,16 @@ import {
   openSkillPanel,
   performUninstall,
   performUpdate,
+  presetAlignDifferences,
+  presetClearAgents,
+  presetGlobalAgents,
+  presetSharedGlobal,
+  hasDifferingCopies,
   runSync,
   setSkillForce,
+  setSkillForceRemoveSource,
   setSkillPolicy,
+  setSkillRemoveSource,
   setSkillScope,
   toggleSkillAgent
 } from './actions.ts'
@@ -36,7 +43,8 @@ import {
   PolicySelect,
   ResultsList,
   ScopeBadge,
-  ScopePicker
+  ScopePicker,
+  type AgentHint
 } from './common.tsx'
 import { formatBytes } from './format.ts'
 import { tr, type Lang } from './i18n.ts'
@@ -200,6 +208,32 @@ export function InstalledTab() {
   )
 }
 
+/**
+ * A compact cross-agent summary for cards whose folder is deployed in two or
+ * more locations, built only from `state.skills` by folder and contentHash.
+ */
+function deploymentSummary(
+  state: SkillsState,
+  skill: InstalledSkillInfo,
+  lang: Lang
+): string | null {
+  const locations = new Map<string, InstalledSkillInfo>()
+  let differs = false
+  for (const copy of state.skills) {
+    if (copy.folder !== skill.folder) continue
+    if (copy.contentHash !== skill.contentHash) differs = true
+    const location = `${copy.scope}:${copy.agentId}`
+    if (!locations.has(location)) locations.set(location, copy)
+  }
+  if (locations.size < 2) return null
+  const labels: string[] = []
+  for (const copy of locations.values()) {
+    if (!labels.includes(copy.agentLabel)) labels.push(copy.agentLabel)
+  }
+  const suffix = differs ? ` ${tr(lang, 'deployDiffers')}` : ''
+  return `${tr(lang, 'deploySummary')}: ${labels.join(', ')}${suffix}`
+}
+
 function SkillCard(props: { skill: InstalledSkillInfo; state: SkillsState }) {
   const lang = useLang()
   const skill = props.skill
@@ -207,6 +241,7 @@ function SkillCard(props: { skill: InstalledSkillInfo; state: SkillsState }) {
   const openKey = read(openSkillPanelAtom)
   const panel = read(skillPanelsAtom)[key]
   const canUpdate = Boolean(skill.source) && !skill.readOnly
+  const deployed = deploymentSummary(props.state, skill, lang)
   const updateTooltip = skill.readOnly
     ? tr(lang, 'readOnly')
     : skill.source
@@ -234,6 +269,11 @@ function SkillCard(props: { skill: InstalledSkillInfo; state: SkillsState }) {
                 </Text>
               ) : null}
             </Row>
+            {deployed ? (
+              <Text size="xs" muted>
+                {deployed}
+              </Text>
+            ) : null}
           </Stack>
           <Row gap="xs" wrap>
             <Button
@@ -248,6 +288,7 @@ function SkillCard(props: { skill: InstalledSkillInfo; state: SkillsState }) {
               size="xs"
               variant="outline"
               icon="copy"
+              tooltip={tr(lang, 'syncTooltip')}
               onPress={() => openSkillPanel(skill, 'sync')}
             >
               {tr(lang, 'sync')}
@@ -373,6 +414,32 @@ function SyncPanel(props: {
   lang: Lang
 }) {
   const { skill, panel, state, lang } = props
+  const hints: Record<string, AgentHint> = {}
+  for (const agent of state.agents) {
+    if (panel.scope === skill.scope && agent.agentId === skill.agentId) {
+      hints[agent.agentId] = { disabled: true, suffix: tr(lang, 'hintSource') }
+      continue
+    }
+    const copy = state.skills.find(
+      (candidate) =>
+        candidate.scope === panel.scope &&
+        candidate.agentId === agent.agentId &&
+        candidate.folder === skill.folder
+    )
+    hints[agent.agentId] = {
+      suffix: copy
+        ? copy.contentHash === skill.contentHash
+          ? tr(lang, 'hintInstalledIdentical')
+          : tr(lang, 'hintInstalledDiffers')
+        : tr(lang, 'hintNotInstalled')
+    }
+  }
+  const canAlign = hasDifferingCopies(state, skill, panel.scope)
+  const sharedDone = skill.scope === 'global' && skill.agentId === 'universal'
+  const moving = panel.removeSource
+  const forceNeeded = moving && skill.origin === 'modified' && !panel.forceRemoveSource
+  const submitDisabled = panel.busy || panel.agents.length === 0 || forceNeeded
+
   return (
     <Box border padding="sm" radius="sm">
       <Stack gap="sm">
@@ -386,12 +453,92 @@ function SyncPanel(props: {
           agents={state.agents}
           scope={panel.scope}
           selected={panel.agents}
+          agentHints={hints}
           onToggle={(agentId) => toggleSkillAgent(skill, agentId)}
         />
         <PolicySelect
           value={panel.policy}
           onChange={(policy) => setSkillPolicy(skill, policy)}
         />
+        <Stack gap="xs">
+          <Text size="xs" weight="medium">
+            {tr(lang, 'presetsLabel')}
+          </Text>
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="agent"
+              disabled={panel.busy}
+              tooltip={tr(lang, 'presetAllGlobalHint')}
+              onPress={() => presetGlobalAgents(skill)}
+            >
+              {tr(lang, 'presetAllGlobal')}
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="link"
+              disabled={panel.busy || sharedDone}
+              tooltip={
+                sharedDone
+                  ? tr(lang, 'presetSharedOnlyDone')
+                  : tr(lang, 'presetSharedOnlyHint')
+              }
+              onPress={() => presetSharedGlobal(skill)}
+            >
+              {tr(lang, 'presetSharedOnly')}
+            </Button>
+            {canAlign ? (
+              <Button
+                size="xs"
+                variant="outline"
+                tone="warning"
+                icon="refresh"
+                disabled={panel.busy}
+                tooltip={tr(lang, 'presetAlignHint')}
+                onPress={() => presetAlignDifferences(skill)}
+              >
+                {tr(lang, 'presetAlign')}
+              </Button>
+            ) : null}
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="remove"
+              disabled={panel.busy}
+              tooltip={tr(lang, 'presetClearHint')}
+              onPress={() => presetClearAgents(skill)}
+            >
+              {tr(lang, 'presetClear')}
+            </Button>
+          </Row>
+        </Stack>
+        <Stack gap="xs">
+          <Checkbox
+            label={tr(lang, 'removeSource')}
+            checked={panel.removeSource}
+            disabled={skill.readOnly}
+            onChange={(checked) => setSkillRemoveSource(skill, checked)}
+          />
+          {skill.readOnly ? (
+            <Text size="xs" muted>
+              {tr(lang, 'removeSourceReadOnly')}
+            </Text>
+          ) : null}
+          {moving && skill.origin === 'modified' ? (
+            <Callout tone="warning" title={tr(lang, 'moveTitle')} icon="warning">
+              {tr(lang, 'moveBody')}
+            </Callout>
+          ) : null}
+          {moving && skill.origin === 'modified' ? (
+            <Checkbox
+              label={tr(lang, 'forceRemoveSource')}
+              checked={panel.forceRemoveSource}
+              onChange={(checked) => setSkillForceRemoveSource(skill, checked)}
+            />
+          ) : null}
+        </Stack>
         {panel.error ? (
           <Text tone="danger" size="xs">
             {panel.error}
@@ -400,13 +547,29 @@ function SyncPanel(props: {
         <Row gap="xs" wrap>
           <Button
             size="sm"
-            icon="copy"
-            disabled={panel.busy || panel.agents.length === 0}
+            icon={moving ? 'next' : 'copy'}
+            disabled={submitDisabled}
             onPress={() => void runSync(skill, lang)}
           >
-            {panel.busy ? tr(lang, 'syncing') : tr(lang, 'syncRun')}
+            {panel.busy
+              ? moving
+                ? tr(lang, 'moving')
+                : tr(lang, 'syncing')
+              : moving
+                ? tr(lang, 'moveRun')
+                : tr(lang, 'syncRun')}
           </Button>
         </Row>
+        {panel.sourceRemoved && panel.sourceBackupId ? (
+          <Callout tone="success" title={tr(lang, 'sourceRemovedTitle')} icon="check">
+            {tr(lang, 'sourceRemovedBody', { backup: panel.sourceBackupId })}
+          </Callout>
+        ) : null}
+        {moving && !panel.sourceRemoved && panel.sourceRemovalMessage ? (
+          <Callout tone="warning" title={tr(lang, 'sourceKeptTitle')} icon="warning">
+            {panel.sourceRemovalMessage}
+          </Callout>
+        ) : null}
         {panel.results ? (
           <ResultsList results={panel.results} title={tr(lang, 'syncResults')} />
         ) : null}

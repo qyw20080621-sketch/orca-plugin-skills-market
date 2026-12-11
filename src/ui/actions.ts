@@ -560,6 +560,20 @@ function patchPanel(key: string, patch: Partial<SkillPanelState>): void {
   })
 }
 
+/** Clears the previous sync answer, so a changed draft never shows stale results. */
+function syncReset(): Pick<
+  SkillPanelState,
+  'results' | 'sourceRemoved' | 'sourceBackupId' | 'sourceRemovalMessage' | 'error'
+> {
+  return {
+    results: null,
+    sourceRemoved: false,
+    sourceBackupId: null,
+    sourceRemovalMessage: null,
+    error: null
+  }
+}
+
 function defaultSyncAgents(
   state: SkillsState | null,
   skill: InstalledSkillInfo,
@@ -604,6 +618,11 @@ export function openSkillPanel(
         message: null,
         results: null,
         force: false,
+        removeSource: false,
+        forceRemoveSource: false,
+        sourceRemoved: false,
+        sourceBackupId: null,
+        sourceRemovalMessage: null,
         scope: reusedScope,
         agents: reusedAgents
       }
@@ -617,6 +636,11 @@ export function openSkillPanel(
         agents: defaultSyncAgents(state, skill, fallbackScope),
         policy: state?.settings.defaultConflictPolicy ?? 'overwrite',
         force: false,
+        removeSource: false,
+        forceRemoveSource: false,
+        sourceRemoved: false,
+        sourceBackupId: null,
+        sourceRemovalMessage: null,
         results: null,
         message: null,
         backupId: null
@@ -671,8 +695,7 @@ export function setSkillScope(skill: InstalledSkillInfo, scope: SkillScope): voi
         ...current,
         scope,
         agents: kept.length > 0 ? kept : defaultSyncAgents(state, skill, scope),
-        results: null,
-        error: null
+        ...syncReset()
       }
     }
   })
@@ -687,16 +710,146 @@ export function toggleSkillAgent(skill: InstalledSkillInfo, agentId: string): vo
     const agents = current.agents.includes(agentId)
       ? current.agents.filter((id) => id !== agentId)
       : [...current.agents, agentId]
-    return { ...prev, [key]: { ...current, agents, results: null, error: null } }
+    return { ...prev, [key]: { ...current, agents, ...syncReset() } }
   })
 }
 
 export function setSkillPolicy(skill: InstalledSkillInfo, policy: ConflictPolicy): void {
-  patchPanel(skillKey(skill), { policy, results: null, error: null })
+  patchPanel(skillKey(skill), { policy, ...syncReset() })
 }
 
 export function setSkillForce(skill: InstalledSkillInfo, force: boolean): void {
   patchPanel(skillKey(skill), { force, error: null })
+}
+
+export function setSkillRemoveSource(
+  skill: InstalledSkillInfo,
+  removeSource: boolean
+): void {
+  const key = skillKey(skill)
+  update(skillPanelsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
+    const current = prev[key]
+    if (!current) return prev
+    return {
+      ...prev,
+      [key]: {
+        ...current,
+        removeSource,
+        forceRemoveSource: removeSource ? current.forceRemoveSource : false,
+        ...syncReset()
+      }
+    }
+  })
+}
+
+export function setSkillForceRemoveSource(
+  skill: InstalledSkillInfo,
+  forceRemoveSource: boolean
+): void {
+  patchPanel(skillKey(skill), { forceRemoveSource, error: null })
+}
+
+/* Convert presets: shape the sync draft from what is already on disk. */
+
+export function writableAgentIds(
+  state: SkillsState | null,
+  scope: SkillScope
+): string[] {
+  return (state?.agents ?? [])
+    .filter((agent) => agentSupportsScope(agent, scope))
+    .map((agent) => agent.agentId)
+}
+
+/** Every writable agent for `scope`, minus the source itself (only when scope matches). */
+function syncTargetsExcept(
+  state: SkillsState | null,
+  skill: InstalledSkillInfo,
+  scope: SkillScope
+): string[] {
+  return writableAgentIds(state, scope).filter(
+    (agentId) => !(scope === skill.scope && agentId === skill.agentId)
+  )
+}
+
+export type DiffCopies = { scope: SkillScope; agents: string[] }
+
+/**
+ * Writable targets that already hold `skill.folder` with a different `contentHash`,
+ * searched in `global` first and then in the panel's current scope.
+ */
+export function differingCopies(
+  state: SkillsState | null,
+  skill: InstalledSkillInfo,
+  panelScope: SkillScope
+): DiffCopies | null {
+  if (!state) return null
+  const scopes: SkillScope[] = panelScope === 'global' ? ['global'] : ['global', 'project']
+  for (const scope of scopes) {
+    const writable = new Set(writableAgentIds(state, scope))
+    const agents: string[] = []
+    for (const copy of state.skills) {
+      if (copy.folder !== skill.folder || copy.scope !== scope) continue
+      if (copy.contentHash === skill.contentHash) continue
+      if (scope === skill.scope && copy.agentId === skill.agentId) continue
+      if (!writable.has(copy.agentId)) continue
+      if (!agents.includes(copy.agentId)) agents.push(copy.agentId)
+    }
+    if (agents.length > 0) return { scope, agents }
+  }
+  return null
+}
+
+export function hasDifferingCopies(
+  state: SkillsState | null,
+  skill: InstalledSkillInfo,
+  panelScope: SkillScope
+): boolean {
+  return differingCopies(state, skill, panelScope) !== null
+}
+
+function applyPreset(
+  skill: InstalledSkillInfo,
+  patch: Partial<Pick<SkillPanelState, 'scope' | 'agents' | 'policy'>>
+): void {
+  const key = skillKey(skill)
+  update(skillPanelsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
+    const current = prev[key]
+    if (!current) return prev
+    return { ...prev, [key]: { ...current, ...patch, ...syncReset() } }
+  })
+}
+
+/** `All Global Agents`: global scope, every writable agent except the source itself. */
+export function presetGlobalAgents(skill: InstalledSkillInfo): void {
+  const state = read(stateAtom)
+  applyPreset(skill, { scope: 'global', agents: syncTargetsExcept(state, skill, 'global') })
+}
+
+/** `Shared .agents only`: global scope, the shared `universal` root only. */
+export function presetSharedGlobal(skill: InstalledSkillInfo): void {
+  const state = read(stateAtom)
+  const shared = writableAgentIds(state, 'global').includes('universal')
+  applyPreset(skill, { scope: 'global', agents: shared ? ['universal'] : [] })
+}
+
+/** `Align differing copies`: overwrite the other copies that drifted from this one. */
+export function presetAlignDifferences(skill: InstalledSkillInfo): void {
+  const state = read(stateAtom)
+  const panels = read(skillPanelsAtom)
+  const key = skillKey(skill)
+  const panelScope = (hasOwn(panels, key) ? panels[key]?.scope : undefined) ?? 'global'
+  const diff = differingCopies(state, skill, panelScope)
+  applyPreset(skill, {
+    scope: diff?.scope ?? 'global',
+    agents: diff?.agents ?? [],
+    policy: 'overwrite'
+  })
+}
+
+export function presetClearAgents(skill: InstalledSkillInfo): void {
+  applyPreset(skill, { agents: [] })
 }
 
 export async function runSync(skill: InstalledSkillInfo, lang: Lang): Promise<void> {
@@ -709,15 +862,38 @@ export async function runSync(skill: InstalledSkillInfo, lang: Lang): Promise<vo
     patchPanel(key, { error: tr(lang, 'noTargetAgents') })
     return
   }
-  patchPanel(key, { busy: true, error: null, results: null })
+  const removeSource = panel.removeSource
+  const forceRemoveSource = removeSource && panel.forceRemoveSource
+  if (removeSource && skill.origin === 'modified' && !forceRemoveSource) {
+    patchPanel(key, { error: tr(lang, 'forceMoveRequired') })
+    return
+  }
+  patchPanel(key, { busy: true, ...syncReset() })
   try {
     const result = await plugin.request('skills.sync', {
       from: skillRef(skill),
       targets,
-      conflictPolicy: panel.policy
+      conflictPolicy: panel.policy,
+      removeSource,
+      forceRemoveSource
     })
     applyState(result.state)
-    patchPanel(key, { busy: false, results: result.results })
+    patchPanel(key, {
+      busy: false,
+      results: result.results,
+      sourceRemoved: result.sourceRemoved,
+      sourceBackupId: result.sourceBackupId,
+      sourceRemovalMessage: result.sourceRemovalMessage
+    })
+    if (result.sourceRemoved) {
+      // The card itself is gone now, so the move is reported at panel level.
+      set(flashAtom, {
+        tone: 'success',
+        text: result.sourceBackupId
+          ? tr(lang, 'syncMovedDone', { backup: result.sourceBackupId })
+          : tr(lang, 'syncMovedDoneNoBackup')
+      })
+    }
   } catch (error) {
     patchPanel(key, { busy: false, error: errText(error) })
   }

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "skills-market",
   "name": "Skills Market",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Discover, preview, install, sync, update, and safely back up Agent Skills across Global and Project scopes.",
   "author": {
     "name": "Owen Qiao",

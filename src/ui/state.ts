@@ -31,7 +31,15 @@ export type SkillPanelState = {
   policy: ConflictPolicy
   /** Drift confirmation for update/uninstall. */
   force: boolean
+  /** Optional move: remove the source folder once every target was written. */
+  removeSource: boolean
+  /** Second confirmation for moving a skill that has local edits. */
+  forceRemoveSource: boolean
   results: InstallResultItem[] | null
+  /** What happened to the source folder after a sync that asked to remove it. */
+  sourceRemoved: boolean
+  sourceBackupId: string | null
+  sourceRemovalMessage: string | null
   message: string | null
   backupId: string | null
 }

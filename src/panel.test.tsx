@@ -13,6 +13,7 @@ import {
   createMockRequests,
   createWorld,
   defaultState,
+  deployedState,
   emptyState,
   globalOnlyState,
   type FixtureWorld
@@ -45,6 +46,30 @@ function buttonInHit(
   return view
     .findAll({ role: 'button', text })
     .find((element) => element.path.includes(`hit-${hitIndex}`))
+}
+
+/** The target-agent checkbox whose label carries this agent id. */
+function agentBox(view: TestPanel, agentId: string) {
+  return view.find({ role: 'checkbox', label: new RegExp(`\\(${agentId}\\)`) })
+}
+
+/** One extra copy of `folder`, as another agent already has it on disk. */
+function copyFor(
+  folder: string,
+  agentId: string,
+  agentLabel: string,
+  hashSuffix = ''
+) {
+  const source = defaultState().skills.find((skill) => skill.folder === folder)
+  assert.ok(source)
+  return {
+    ...source,
+    agentId,
+    agentLabel,
+    rootPath: `C:/Users/Admin/${agentId}/skills`,
+    skillPath: `C:/Users/Admin/${agentId}/skills/${folder}`,
+    contentHash: `${source!.contentHash}${hashSuffix}`
+  }
 }
 
 function assertClean(view: TestPanel): void {
@@ -165,13 +190,13 @@ test('toggles an in-place SKILL.md and file preview inside the clicked card', as
 test('syncs an installed skill to selected targets with per-target results', async () => {
   const { view, host } = await open()
 
-  const syncButton = buttonInCard(view, 'Sync', 'global:codex:code-review')
+  const syncButton = buttonInCard(view, 'Convert / Sync', 'global:codex:code-review')
   assert.ok(syncButton)
   await view.press(syncButton!)
 
   await view.select({ label: 'Target scope' }, 'project')
   await view.select({ label: 'Conflict policy' }, 'rename')
-  await view.press({ role: 'button', text: 'Sync now' })
+  await view.press({ role: 'button', text: 'Convert now' })
 
   assert.deepEqual(requestInputs(host, 'skills.sync')[0], {
     from: { scope: 'global', agentId: 'codex', folder: 'code-review' },
@@ -179,7 +204,9 @@ test('syncs an installed skill to selected targets with per-target results', asy
       { scope: 'project', agentId: 'universal' },
       { scope: 'project', agentId: 'claude' }
     ],
-    conflictPolicy: 'rename'
+    conflictPolicy: 'rename',
+    removeSource: false,
+    forceRemoveSource: false
   })
   assert.equal(view.findAll({ text: 'New installation' }).length, 2)
   assert.equal(view.findAll({ text: 'installed' }).length, 2)
@@ -504,10 +531,10 @@ test('resets panel busy state after update, clears stale plan on target change, 
   await view.press({ role: 'button', text: 'Confirm Update' })
 
   // Re-open Sync on that same skill — Sync now button must NOT be stuck disabled (busy: true)
-  const syncBtn = buttonInCard(view, 'Sync', 'global:codex:code-review')
+  const syncBtn = buttonInCard(view, 'Convert / Sync', 'global:codex:code-review')
   assert.ok(syncBtn)
   await view.press(syncBtn!)
-  const syncNow = view.find({ role: 'button', text: 'Sync now' })
+  const syncNow = view.find({ role: 'button', text: 'Convert now' })
   assert.ok(syncNow)
   assert.equal(syncNow!.disabled, false)
 
@@ -529,6 +556,197 @@ test('resets panel busy state after update, clears stale plan on target change, 
 
   await view.toggle({ label: 'Claude (claude)' })
   assert.equal(view.find({ text: 'Planned actions' }), null)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('one-click convert presets pick all global agents, the shared root, differing copies or clear', async () => {
+  const world = createWorld()
+  world.state = {
+    ...world.state,
+    skills: [
+      ...world.state.skills,
+      copyFor('code-review', 'claude', 'Claude', '-drift')
+    ]
+  }
+  const { view } = await open({ world, locale: 'zh-CN' })
+  const cardKey = 'global:codex:code-review'
+  await view.press(buttonInCard(view, '转换 / 同步', cardKey)!)
+
+  // The source agent is locked and says why.
+  assert.equal(agentBox(view, 'codex')!.disabled, true)
+  assert.ok(view.find({ label: 'Codex (codex) (当前来源)' }))
+
+  await view.press(buttonInCard(view, '转为全 Agent 全局可用', cardKey)!)
+  assert.equal(agentBox(view, 'universal')!.props.checked, true)
+  assert.equal(agentBox(view, 'claude')!.props.checked, true)
+  assert.equal(agentBox(view, 'cursor')!.props.checked, true)
+  assert.equal(agentBox(view, 'codex')!.props.checked, false)
+
+  await view.press(buttonInCard(view, '仅共享全局 (.agents)', cardKey)!)
+  assert.equal(agentBox(view, 'universal')!.props.checked, true)
+  assert.equal(agentBox(view, 'claude')!.props.checked, false)
+  assert.equal(agentBox(view, 'cursor')!.props.checked, false)
+
+  await view.select({ label: '冲突策略' }, 'skip')
+  await view.press(buttonInCard(view, '对齐差异副本', cardKey)!)
+  assert.equal(view.valueOf({ label: '冲突策略' }), 'overwrite')
+  assert.equal(agentBox(view, 'claude')!.props.checked, true)
+  assert.equal(agentBox(view, 'universal')!.props.checked, false)
+  assert.equal(agentBox(view, 'cursor')!.props.checked, false)
+
+  await view.press(buttonInCard(view, '清空选择', cardKey)!)
+  assert.equal(agentBox(view, 'claude')!.props.checked, false)
+  assert.equal(view.find({ role: 'button', text: '立即转换' })?.disabled, true)
+
+  // The shared .agents copy cannot be converted onto itself.
+  const sharedKey = 'global:universal:pdf-toolkit'
+  await view.press(buttonInCard(view, '转换 / 同步', sharedKey)!)
+  const sharedPreset = buttonInCard(view, '仅共享全局 (.agents)', sharedKey)
+  assert.ok(sharedPreset)
+  assert.equal(sharedPreset!.disabled, true)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('marks every target agent with its cross-agent installation state', async () => {
+  const world = createWorld()
+  world.state = {
+    ...world.state,
+    skills: [
+      ...world.state.skills,
+      copyFor('code-review', 'universal', 'Shared (.agents)'),
+      copyFor('code-review', 'claude', 'Claude', '-drift')
+    ]
+  }
+  const { view } = await open({ world })
+
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:codex:code-review')!)
+
+  assert.equal(view.find({ role: 'checkbox', label: 'Codex (codex) (Source)' })?.disabled, true)
+  assert.equal(
+    view.find({
+      role: 'checkbox',
+      label: 'Shared (.agents) (universal) (Installed · identical)'
+    })?.disabled,
+    false
+  )
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Claude (claude) (Installed · differs)' })?.disabled,
+    false
+  )
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Cursor (cursor) (Not installed)' })?.disabled,
+    false
+  )
+
+  // Discover keeps the plain picker: no installation hints outside SyncPanel.
+  await view.select({ type: 'Tabs' }, 'discover')
+  await view.type({ label: 'Search skills.sh' }, 'design')
+  await view.press({ role: 'button', text: 'Search' })
+  await view.press(view.findAll({ role: 'button', text: 'Configure / Install' })[0])
+  assert.ok(view.find({ role: 'checkbox', label: 'Claude (claude)' }))
+  assert.equal(view.find({ label: /\(Installed · (identical|differs)\)/ }), null)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('moves the original only after copies land, gated for read-only and modified skills', async () => {
+  const { view, host } = await open()
+
+  // Read-only sources can be copied but never moved.
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:codex:.system')!)
+  const readOnlyMove = view.find({
+    role: 'checkbox',
+    label: 'Remove original after transfer (Move, auto-backed up)'
+  })
+  assert.ok(readOnlyMove)
+  assert.equal(readOnlyMove!.props.checked, false)
+  assert.equal(readOnlyMove!.disabled, true)
+  assert.ok(view.find({ text: 'Read-only/system skills can only be copied' }))
+
+  // Locally modified sources need the extra confirmation before Move can run.
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:codex:code-review')!)
+  const move = view.find({
+    role: 'checkbox',
+    label: 'Remove original after transfer (Move, auto-backed up)'
+  })
+  assert.ok(move)
+  assert.equal(move!.props.checked, false)
+  assert.equal(move!.disabled, false)
+  assert.equal(view.find({ role: 'button', text: 'Convert now' })?.disabled, false)
+
+  await view.toggle({ label: 'Remove original after transfer (Move, auto-backed up)' })
+  assert.ok(view.find({ text: /This skill has local edits/ }))
+  const gated = view.find({ role: 'button', text: 'Move now' })
+  assert.ok(gated)
+  assert.equal(gated!.disabled, true)
+  assert.equal(view.find({ role: 'checkbox', label: 'Force move modified original' })?.disabled, false)
+
+  await view.toggle({ label: 'Force move modified original' })
+  assert.equal(view.find({ role: 'button', text: 'Move now' })?.disabled, false)
+  await view.press({ role: 'button', text: 'Move now' })
+
+  const call = requestInputs(host, 'skills.sync')[0] as Record<string, unknown>
+  assert.equal(call.removeSource, true)
+  assert.equal(call.forceRemoveSource, true)
+  assert.ok(view.find({ text: /Moved · original backed up as bk_move_0001/ }))
+  // The source card is gone; the two new copies remain.
+  const copies = view.findAll({ role: 'text', text: 'Code Review (code-review)' })
+  assert.equal(copies.length, 2)
+  assert.equal(
+    copies.some((element) => element.path.includes('skill-global:codex:code-review')),
+    false
+  )
+  assert.equal(view.find({ text: '7 skills' })?.text, '7 skills')
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('keeps the original and explains why when every target was skipped', async () => {
+  const world = createWorld()
+  world.state = {
+    ...world.state,
+    skills: [...world.state.skills, copyFor('pdf-toolkit', 'claude', 'Claude')]
+  }
+  const { view, host } = await open({ world })
+
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:universal:pdf-toolkit')!)
+  await view.select({ label: 'Conflict policy' }, 'skip')
+  await view.toggle({ label: 'Remove original after transfer (Move, auto-backed up)' })
+  await view.press({ role: 'button', text: 'Move now' })
+
+  const call = requestInputs(host, 'skills.sync')[0] as Record<string, unknown>
+  assert.deepEqual(call.targets, [{ scope: 'global', agentId: 'claude' }])
+  assert.equal(call.removeSource, true)
+  assert.ok(view.find({ text: /Original kept/ }))
+  assert.ok(view.find({ text: /all targets were skipped/ }))
+  assert.ok(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }))
+  assert.equal(view.find({ text: '7 skills' })?.text, '7 skills')
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('summarises cross-agent deployment per folder and flags drifted copies', async () => {
+  const world = createWorld({ state: deployedState() })
+  const { view } = await open({ world })
+
+  assert.ok(
+    view.find({ text: 'Deployed: Shared (.agents), Claude, Codex (differs)' })
+  )
+  // Cards whose folder lives in a single location stay uncluttered.
+  assert.equal(view.find({ role: 'text', text: /Deployed: .*Code Review/ }), null)
+  assert.equal(view.findAll({ role: 'text', text: /^Deployed: / }).length, 3)
+
+  await view.press({ role: 'button', text: '中/EN' })
+  assert.ok(
+    view.find({ text: '分布: Shared (.agents), Claude, Codex (有差异)' })
+  )
 
   assertClean(view)
   await view.unmount()

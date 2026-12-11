@@ -375,6 +375,32 @@ export function emptyState(): SkillsState {
   }
 }
 
+/**
+ * One folder deployed in three global agent roots, with one missing and one
+ * drifted copy, so cross-agent distribution and alignment can be seen.
+ */
+export function deployedState(): SkillsState {
+  const state = defaultState()
+  const source = state.skills.find((skill) => skill.folder === 'pdf-toolkit')
+  if (!source) return state
+  const identical: InstalledSkillInfo = {
+    ...source,
+    agentId: 'claude',
+    agentLabel: 'Claude',
+    rootPath: `${HOME}/.claude/skills`,
+    skillPath: `${HOME}/.claude/skills/pdf-toolkit`
+  }
+  const drifted: InstalledSkillInfo = {
+    ...source,
+    agentId: 'codex',
+    agentLabel: 'Codex',
+    rootPath: `${HOME}/.codex/skills`,
+    skillPath: `${HOME}/.codex/skills/pdf-toolkit`,
+    contentHash: `${source.contentHash}-drift`
+  }
+  return { ...state, skills: [...state.skills, identical, drifted] }
+}
+
 export const SEARCH_HITS: SearchSkillResult[] = [
   {
     id: 'anthropics/skills/pdf-toolkit',
@@ -734,6 +760,77 @@ export function syncResultsFor(
   }))
 }
 
+/**
+ * Writes the kept sync results into the mock world, exactly as the worker would:
+ * each installed/overwritten/renamed target becomes a copy with the source's hash.
+ */
+function applySyncCopies(
+  state: SkillsState,
+  from: InstalledSkillInfo,
+  results: readonly InstallResultItem[]
+): SkillsState {
+  const next = [...state.skills]
+  for (const result of results) {
+    if (
+      result.status !== 'installed' &&
+      result.status !== 'renamed' &&
+      result.status !== 'overwritten'
+    ) {
+      continue
+    }
+    const index = next.findIndex(
+      (skill) =>
+        skill.scope === result.scope &&
+        skill.agentId === result.agentId &&
+        skill.folder === result.folder
+    )
+    const agent = state.agents.find((entry) => entry.agentId === result.agentId)
+    const entry: InstalledSkillInfo = {
+      scope: result.scope,
+      agentId: result.agentId,
+      agentLabel: agent?.label ?? result.agentId,
+      folder: result.folder,
+      name: from.name,
+      description: from.description,
+      rootPath:
+        result.scope === 'global' ? agent?.globalRoot ?? '' : agent?.projectRoot ?? '',
+      skillPath: result.targetPath ?? '',
+      origin: 'managed',
+      readOnly: false,
+      source: from.source ?? `sync:${from.scope}:${from.agentId}/${from.folder}`,
+      sourceKind: from.sourceKind ?? 'local',
+      sourceSkillId: from.sourceSkillId ?? from.folder,
+      contentHash: from.contentHash,
+      installedAt: from.installedAt,
+      updatedAt: '2026-02-12T08:00:00.000Z',
+      filesCount: from.filesCount,
+      totalBytes: from.totalBytes,
+      frontmatter: { ...from.frontmatter },
+      tags: [...from.tags]
+    }
+    if (index >= 0) next[index] = entry
+    else next.push(entry)
+  }
+  return { ...state, skills: next }
+}
+
+/** A `move` snapshot for the removed source, numbered like the worker's backups. */
+function moveBackupFor(state: SkillsState, skill: InstalledSkillInfo): BackupSummary {
+  const count = state.backups.filter((backup) => backup.reason === 'move').length + 1
+  return {
+    id: `bk_move_${String(count).padStart(4, '0')}`,
+    createdAt: '2026-02-12T10:00:00.000Z',
+    reason: 'move',
+    scope: skill.scope,
+    agentId: skill.agentId,
+    folder: skill.folder,
+    targetPath: skill.skillPath,
+    source: skill.source,
+    filesCount: skill.filesCount,
+    totalBytes: skill.totalBytes
+  }
+}
+
 /* World ------------------------------------------------------------------ */
 
 export type FixtureWorld = {
@@ -837,13 +934,85 @@ export function createMockRequests(world: FixtureWorld): MockRequests {
       conflictPolicy: ConflictPolicy
       removeSource?: boolean
       forceRemoveSource?: boolean
-    }) => ({
-      results: syncResultsFor(world.state, input),
-      sourceRemoved: false,
-      sourceBackupId: null,
-      sourceRemovalMessage: null,
-      state: world.state
-    }),
+    }) => {
+      const from = findSkill(world.state, input.from)
+      if (!from) {
+        throw new Error(
+          `Source skill not found: ${input.from.scope}/${input.from.agentId}/${input.from.folder}`
+        )
+      }
+
+      // The worker refuses an impossible move before it touches any target.
+      const removeSource = input.removeSource === true
+      if (removeSource && (from.readOnly || from.origin === 'system')) {
+        throw new Error('Cannot remove read-only or system skill source')
+      }
+      if (removeSource && from.origin === 'modified' && input.forceRemoveSource !== true) {
+        throw new Error(
+          'Source skill has local modifications (drift); pass forceRemoveSource: true to remove source'
+        )
+      }
+
+      const results = syncResultsFor(world.state, input)
+      world.state = applySyncCopies(world.state, from, results)
+
+      let sourceRemoved = false
+      let sourceBackupId: string | null = null
+      let sourceRemovalMessage: string | null = null
+
+      if (removeSource) {
+        const includesSourceTarget = input.targets.some(
+          (target) =>
+            target.scope === input.from.scope &&
+            target.agentId === input.from.agentId &&
+            (target.folderName ?? input.from.folder) === input.from.folder
+        )
+        const hasFailed = results.some(
+          (result) => result.status === 'failed' || result.status === 'blocked'
+        )
+        const wroteAny = results.some(
+          (result) =>
+            result.status === 'installed' ||
+            result.status === 'overwritten' ||
+            result.status === 'renamed'
+        )
+        if (includesSourceTarget) {
+          sourceRemovalMessage =
+            'Source kept because the source location is included in targets'
+        } else if (hasFailed) {
+          sourceRemovalMessage =
+            'Source kept because one or more targets failed or were blocked'
+        } else if (!wroteAny) {
+          sourceRemovalMessage =
+            'Source kept because all targets were skipped (no target was written)'
+        } else {
+          const backup = moveBackupFor(world.state, from)
+          world.state = {
+            ...world.state,
+            skills: world.state.skills.filter(
+              (skill) =>
+                !(
+                  skill.scope === from.scope &&
+                  skill.agentId === from.agentId &&
+                  skill.folder === from.folder
+                )
+            ),
+            backups: [backup, ...world.state.backups]
+          }
+          sourceRemoved = true
+          sourceBackupId = backup.id
+          sourceRemovalMessage = 'Source backed up and removed'
+        }
+      }
+
+      return {
+        results,
+        sourceRemoved,
+        sourceBackupId,
+        sourceRemovalMessage,
+        state: world.state
+      }
+    },
     'skills.uninstall': (input: SkillRef & { force?: boolean }) => {
       const target = `${input.scope}/${input.agentId}/${input.folder}`
       world.state = {
