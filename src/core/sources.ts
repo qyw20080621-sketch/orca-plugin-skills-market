@@ -10,8 +10,9 @@ import { parseSkillMarkdown } from './frontmatter.ts'
 import {
   copySkillDirectory,
   hashSkillDirectory,
+  isPrototypeKey,
   isWithinRoot,
-  pathExists,
+  normalizePathForComparison,
   removeDirSafe,
   validateFolderName,
   validateRelativeFilePath
@@ -21,8 +22,14 @@ const execFileAsync = promisify(execFile)
 
 const DEFAULT_TIMEOUT_MS = 20_000
 const MAX_SKILL_MD_PREVIEW_CHARS = 32_768
+const MAX_WELL_KNOWN_SKILLS = 100
+const MAX_WELL_KNOWN_FILES_PER_SKILL = 200
 const MAX_WELL_KNOWN_FILE_BYTES = 2 * 1024 * 1024
+const MAX_WELL_KNOWN_TOTAL_BYTES = 16 * 1024 * 1024
 const MAX_DISCOVER_DEPTH = 5
+const CONTROL_OR_SPACE_RE = /[\u0000-\u0020\u007f]/
+const DOMAIN_LABEL_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/
+const GIT_SCP_RE = /^git@([A-Za-z0-9.-]+):([^\s]+)$/
 
 export type FetchLike = (
   input: string,
@@ -31,6 +38,8 @@ export type FetchLike = (
   ok: boolean
   status: number
   statusText: string
+  url?: string
+  headers?: { get(name: string): string | null }
   json(): Promise<unknown>
   arrayBuffer(): Promise<ArrayBuffer>
 }>
@@ -87,7 +96,8 @@ export async function defaultExecGit(
 async function fetchWithTimeout(
   fetchFn: FetchLike,
   url: string,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: { requirePublicHttps?: boolean }
 ): Promise<Awaited<ReturnType<FetchLike>>> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -96,6 +106,18 @@ async function fetchWithTimeout(
       signal: controller.signal,
       headers: { Accept: 'application/json, text/plain, */*' }
     })
+    if (options?.requirePublicHttps && typeof res.url === 'string' && res.url.length > 0) {
+      let finalUrl: URL
+      try {
+        finalUrl = new URL(res.url)
+      } catch {
+        throw pluginError('invalid_params', `Blocked invalid redirect URL: ${res.url}`)
+      }
+      if (finalUrl.protocol !== 'https:') {
+        throw pluginError('invalid_params', `Blocked non-HTTPS redirect: ${res.url}`)
+      }
+      validateSafeHost(finalUrl.host, { requirePublicDomain: true })
+    }
     if (!res.ok) {
       throw pluginError(
         res.status === 429 ? 'rate_limited' : 'unavailable',
@@ -157,8 +179,9 @@ export async function searchSkillsSh(options: {
     const skillId = typeof r.skillId === 'string' ? r.skillId.trim() : ''
     const name = typeof r.name === 'string' ? r.name.trim() : skillId
     const id = typeof r.id === 'string' ? r.id.trim() : `${source}/${skillId}`
+    const rawInstalls = typeof r.installs === 'number' ? r.installs : Number(r.installs)
     const installs =
-      typeof r.installs === 'number' && Number.isFinite(r.installs) ? r.installs : Number(r.installs) || 0
+      Number.isFinite(rawInstalls) && rawInstalls >= 0 ? Math.floor(rawInstalls) : 0
 
     if (!source || !skillId) continue
     normalized.push({
@@ -182,7 +205,98 @@ export async function searchSkillsSh(options: {
 
 const GITHUB_SHORTHAND_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const BARE_DOMAIN_RE = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?::\d{1,5})?$/
-const WELL_KNOWN_URL_RE = /^https?:\/\/([^/]+)\/\.well-known\/skills\/index\.json(?:\?.*)?$/i
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.$/, '')
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.includes(':') ||
+    lower.startsWith('[')
+  ) {
+    return true
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower)
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])]
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function validateSafeHost(host: string, options?: { requirePublicDomain?: boolean }): string {
+  if (!host || CONTROL_OR_SPACE_RE.test(host)) {
+    throw pluginError('invalid_params', `Invalid host: ${host}`)
+  }
+  let hostname = host
+  let portStr = ''
+  const colonIdx = host.lastIndexOf(':')
+  if (colonIdx !== -1 && !host.includes('[')) {
+    hostname = host.slice(0, colonIdx)
+    portStr = host.slice(colonIdx + 1)
+    if (!/^\d{1,5}$/.test(portStr)) {
+      throw pluginError('invalid_params', `Invalid port in host: ${host}`)
+    }
+    const portNum = Number(portStr)
+    if (portNum < 1 || portNum > 65535) {
+      throw pluginError('invalid_params', `Port out of range in host: ${host}`)
+    }
+  }
+  if (!hostname || hostname.startsWith('-') || hostname.includes('..')) {
+    throw pluginError('invalid_params', `Invalid hostname: ${host}`)
+  }
+  const labels = hostname.split('.')
+  const minLabels = options?.requirePublicDomain ? 2 : 1
+  if (labels.length < minLabels || labels.some((label) => !DOMAIN_LABEL_RE.test(label))) {
+    throw pluginError('invalid_params', `Invalid domain name: ${host}`)
+  }
+  if (options?.requirePublicDomain && isPrivateOrLocalHost(hostname)) {
+    throw pluginError('invalid_params', `Blocked private or local well-known host: ${host}`)
+  }
+  return portStr ? `${hostname}:${portStr}` : hostname
+}
+
+function validateGitScpUrl(raw: string): string {
+  if (CONTROL_OR_SPACE_RE.test(raw) || raw.startsWith('-')) {
+    throw pluginError('invalid_params', `Invalid Git SSH URL: ${raw}`)
+  }
+  const match = GIT_SCP_RE.exec(raw)
+  if (!match) {
+    throw pluginError('invalid_params', `Invalid Git SSH URL: ${raw}`)
+  }
+  const host = match[1]
+  const repoPath = match[2]
+  if (!host || host.startsWith('-') || host.includes('..')) {
+    throw pluginError('invalid_params', `Invalid Git SSH hostname: ${raw}`)
+  }
+  const labels = host.split('.')
+  if (labels.some((label) => !DOMAIN_LABEL_RE.test(label))) {
+    throw pluginError('invalid_params', `Invalid Git SSH hostname: ${raw}`)
+  }
+  if (
+    !repoPath ||
+    repoPath.startsWith('-') ||
+    repoPath.startsWith('/') ||
+    repoPath.includes('..') ||
+    repoPath.includes('\\')
+  ) {
+    throw pluginError('invalid_params', `Invalid Git SSH repository path: ${raw}`)
+  }
+  return raw
+}
 
 export type ClassifiedSourceInput =
   | { kind: 'github'; repo: string; cloneUrl: string; label: string }
@@ -195,46 +309,87 @@ export function classifySourceInput(rawInput: string): ClassifiedSourceInput {
   if (!trimmed) {
     throw pluginError('invalid_params', 'Source input must not be empty')
   }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw pluginError('invalid_params', 'Source input contains invalid control characters')
+  }
 
-  const wkMatch = WELL_KNOWN_URL_RE.exec(trimmed)
-  if (wkMatch) {
-    const domain = wkMatch[1]
+  // Block git CLI option injection and unsafe remote-helper prefixes (e.g. ext::, fd::)
+  if (trimmed.startsWith('-')) {
+    throw pluginError('invalid_params', `Source input must not start with '-': ${trimmed}`)
+  }
+  if (/^(ext|fd)::/i.test(trimmed)) {
+    throw pluginError('invalid_params', `Unsupported Git remote helper syntax: ${trimmed}`)
+  }
+
+  if (trimmed.startsWith('git@')) {
+    const safeUrl = validateGitScpUrl(trimmed)
     return {
-      kind: 'well-known',
-      domain,
-      indexUrl: `https://${domain}/.well-known/skills/index.json`,
-      label: domain
+      kind: 'git',
+      cloneUrl: safeUrl,
+      label: safeUrl
     }
   }
 
-  if (
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('ssh://') ||
-    trimmed.startsWith('git://') ||
-    trimmed.startsWith('git@')
-  ) {
-    // Check if an https://domain or https://domain/ URL with no path is actually a well-known domain
-    if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
-      try {
-        const u = new URL(trimmed)
-        if ((u.pathname === '/' || u.pathname === '') && !u.search && !u.hash) {
-          return {
-            kind: 'well-known',
-            domain: u.host,
-            indexUrl: `https://${u.host}/.well-known/skills/index.json`,
-            label: u.host
-          }
+  if (SCHEME_RE.test(trimmed)) {
+    if (CONTROL_OR_SPACE_RE.test(trimmed)) {
+      throw pluginError('invalid_params', `URL must not contain whitespace: ${trimmed}`)
+    }
+    let u: URL
+    try {
+      u = new URL(trimmed)
+    } catch {
+      throw pluginError('invalid_params', `Invalid URL: ${trimmed}`)
+    }
+
+    if (u.protocol === 'https:') {
+      if (u.username || u.password) {
+        throw pluginError('invalid_params', 'HTTPS source URL must not embed credentials')
+      }
+      if (u.pathname.toLowerCase() === '/.well-known/skills/index.json') {
+        const domain = validateSafeHost(u.host, { requirePublicDomain: true })
+        return {
+          kind: 'well-known',
+          domain,
+          indexUrl: `https://${domain}/.well-known/skills/index.json`,
+          label: domain
         }
-      } catch {
-        throw pluginError('invalid_params', `Invalid URL: ${trimmed}`)
+      }
+      if ((u.pathname === '/' || u.pathname === '') && !u.search && !u.hash) {
+        const domain = validateSafeHost(u.host, { requirePublicDomain: true })
+        return {
+          kind: 'well-known',
+          domain,
+          indexUrl: `https://${domain}/.well-known/skills/index.json`,
+          label: domain
+        }
+      }
+      validateSafeHost(u.host)
+      return {
+        kind: 'git',
+        cloneUrl: trimmed,
+        label: trimmed
       }
     }
-    return {
-      kind: 'git',
-      cloneUrl: trimmed,
-      label: trimmed
+
+    if (u.protocol === 'ssh:') {
+      if (u.username.startsWith('-') || u.hostname.startsWith('-')) {
+        throw pluginError('invalid_params', `Unsafe SSH URL: ${trimmed}`)
+      }
+      validateSafeHost(u.host)
+      if (!u.pathname || u.pathname === '/' || u.pathname.includes('..')) {
+        throw pluginError('invalid_params', `Invalid SSH Git repository path: ${trimmed}`)
+      }
+      return {
+        kind: 'git',
+        cloneUrl: trimmed,
+        label: trimmed
+      }
     }
+
+    throw pluginError(
+      'invalid_params',
+      `Unsupported URL scheme "${u.protocol}"; use https://, ssh://, git@host:repo, owner/repo, domain, or local path`
+    )
   }
 
   // Local path indicators take precedence over shorthand/domain matching
@@ -259,10 +414,25 @@ export function classifySourceInput(rawInput: string): ClassifiedSourceInput {
 
   if (GITHUB_SHORTHAND_RE.test(trimmed)) {
     const [owner, repo] = trimmed.split('/')
-    if (owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    const cleanRepo = repo.endsWith('.git') ? repo.slice(0, -4) : repo
+    if (
+      !owner ||
+      !cleanRepo ||
+      owner === '.' ||
+      owner === '..' ||
+      cleanRepo === '.' ||
+      cleanRepo === '..' ||
+      owner.startsWith('-') ||
+      owner.startsWith('.') ||
+      owner.endsWith('.') ||
+      cleanRepo.startsWith('-') ||
+      cleanRepo.startsWith('.') ||
+      cleanRepo.endsWith('.') ||
+      isPrototypeKey(owner) ||
+      isPrototypeKey(cleanRepo)
+    ) {
       throw pluginError('invalid_params', `Invalid GitHub repository: ${trimmed}`)
     }
-    const cleanRepo = repo.endsWith('.git') ? repo.slice(0, -4) : repo
     const slug = `${owner}/${cleanRepo}`
     return {
       kind: 'github',
@@ -273,11 +443,12 @@ export function classifySourceInput(rawInput: string): ClassifiedSourceInput {
   }
 
   if (BARE_DOMAIN_RE.test(trimmed) && !trimmed.startsWith('.')) {
+    const domain = validateSafeHost(trimmed, { requirePublicDomain: true })
     return {
       kind: 'well-known',
-      domain: trimmed,
-      indexUrl: `https://${trimmed}/.well-known/skills/index.json`,
-      label: trimmed
+      domain,
+      indexUrl: `https://${domain}/.well-known/skills/index.json`,
+      label: domain
     }
   }
 
@@ -288,14 +459,39 @@ export function classifySourceInput(rawInput: string): ClassifiedSourceInput {
   }
 }
 
+async function hasRegularSkillMd(dir: string): Promise<boolean> {
+  const mdPath = path.join(dir, 'SKILL.md')
+  try {
+    const lst = await fs.lstat(mdPath)
+    if (lst.isFile()) return true
+    if (lst.isSymbolicLink()) {
+      const rootReal = await fs.realpath(dir)
+      const mdReal = await fs.realpath(mdPath)
+      if (!isWithinRoot(rootReal, mdReal, { allowEqual: false })) return false
+      const st = await fs.stat(mdReal)
+      return st.isFile()
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 async function discoverSkillDirs(
   rootDir: string,
   maxDepth = MAX_DISCOVER_DEPTH
 ): Promise<Array<{ dir: string; depth: number }>> {
   const found: Array<{ dir: string; depth: number }> = []
+  let rootReal: string
+  try {
+    rootReal = await fs.realpath(rootDir)
+  } catch {
+    return []
+  }
+  const visited = new Set<string>([normalizePathForComparison(rootReal)])
 
   async function walk(currentDir: string, depth: number): Promise<void> {
-    if (await pathExists(path.join(currentDir, 'SKILL.md'))) {
+    if (await hasRegularSkillMd(currentDir)) {
       found.push({ dir: currentDir, depth })
       return
     }
@@ -314,7 +510,17 @@ async function discoverSkillDirs(
       if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.system') {
         continue
       }
-      await walk(path.join(currentDir, entry.name), depth + 1)
+      const nextDir = path.join(currentDir, entry.name)
+      try {
+        const nextReal = await fs.realpath(nextDir)
+        if (!isWithinRoot(rootReal, nextReal, { allowEqual: false })) continue
+        const key = normalizePathForComparison(nextReal)
+        if (visited.has(key)) continue
+        visited.add(key)
+      } catch {
+        continue
+      }
+      await walk(nextDir, depth + 1)
     }
   }
 
@@ -336,13 +542,12 @@ async function stageDiscoveredSkill(options: {
   localOriginPath: string | null
 }): Promise<StagedSkill> {
   const { sourceDir, suggestedSkillId, stageSkillsRoot, localOriginPath } = options
-  const rawMd = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8')
-  const parsed = parseSkillMarkdown(rawMd)
-
-  const candidateId = suggestedSkillId
-  const skillId = validateFolderName(candidateId)
+  const skillId = validateFolderName(suggestedSkillId)
   const stagedPath = path.join(stageSkillsRoot, skillId)
+  // Validate and copy the skill directory FIRST so escaping symlinks are rejected before reading SKILL.md
   const hashInfo = await copySkillDirectory(sourceDir, stagedPath)
+  const rawMd = await fs.readFile(path.join(stagedPath, 'SKILL.md'), 'utf8')
+  const parsed = parseSkillMarkdown(rawMd)
 
   const rawSkillMdPreview =
     rawMd.length > MAX_SKILL_MD_PREVIEW_CHARS
@@ -385,53 +590,59 @@ export async function resolveSource(options: {
       const repoDir = path.join(stageDir, 'repo')
       const gitEnv: NodeJS.ProcessEnv = {
         ...process.env,
-        GIT_TERMINAL_PROMPT: '0'
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_ALLOW_PROTOCOL: 'https:ssh'
       }
-      await execGit(['clone', '--depth', '1', '--', classified.cloneUrl, repoDir], {
-        env: gitEnv,
-        timeoutMs
-      })
+      try {
+        await execGit(['clone', '--depth', '1', '--', classified.cloneUrl, repoDir], {
+          env: gitEnv,
+          timeoutMs
+        })
 
-      const discovered = await discoverSkillDirs(repoDir)
-      if (discovered.length === 0) {
-        throw pluginError('invalid_params', `No skills (SKILL.md) found in ${classified.label}`)
-      }
+        const discovered = await discoverSkillDirs(repoDir)
+        if (discovered.length === 0) {
+          throw pluginError('invalid_params', `No skills (SKILL.md) found in ${classified.label}`)
+        }
 
-      const fallbackRootId = inferRepoBaseName(classified.cloneUrl)
-      const staged: StagedSkill[] = []
-      const seenIds = new Set<string>()
+        const fallbackRootId = inferRepoBaseName(classified.cloneUrl)
+        const staged: StagedSkill[] = []
+        const seenIds = new Set<string>()
 
-      for (const item of discovered) {
-        const candidateId = item.depth === 0 ? fallbackRootId : path.basename(item.dir)
-        if (options.skillId && candidateId !== options.skillId) continue
-        if (seenIds.has(candidateId)) continue
-        seenIds.add(candidateId)
+        for (const item of discovered) {
+          const candidateId = item.depth === 0 ? fallbackRootId : path.basename(item.dir)
+          if (options.skillId && candidateId !== options.skillId) continue
+          const seenKey = process.platform === 'win32' ? candidateId.toLowerCase() : candidateId
+          if (seenIds.has(seenKey)) continue
+          seenIds.add(seenKey)
 
-        staged.push(
-          await stageDiscoveredSkill({
-            sourceDir: item.dir,
-            suggestedSkillId: candidateId,
-            stageSkillsRoot,
-            localOriginPath: null
-          })
-        )
-      }
+          staged.push(
+            await stageDiscoveredSkill({
+              sourceDir: item.dir,
+              suggestedSkillId: candidateId,
+              stageSkillsRoot,
+              localOriginPath: null
+            })
+          )
+        }
 
-      if (staged.length === 0) {
-        throw pluginError(
-          'invalid_params',
-          options.skillId
-            ? `Skill "${options.skillId}" not found in ${classified.label}`
-            : `No valid skills found in ${classified.label}`
-        )
-      }
+        if (staged.length === 0) {
+          throw pluginError(
+            'invalid_params',
+            options.skillId
+              ? `Skill "${options.skillId}" not found in ${classified.label}`
+              : `No valid skills found in ${classified.label}`
+          )
+        }
 
-      return {
-        sourceLabel: classified.label,
-        sourceKind: classified.kind,
-        resolvedSource: classified.kind === 'github' ? classified.repo : classified.cloneUrl,
-        stageDir,
-        skills: staged
+        return {
+          sourceLabel: classified.label,
+          sourceKind: classified.kind,
+          resolvedSource: classified.kind === 'github' ? classified.repo : classified.cloneUrl,
+          stageDir,
+          skills: staged
+        }
+      } finally {
+        await removeDirSafe(repoDir).catch(() => {})
       }
     }
 
@@ -441,7 +652,16 @@ export async function resolveSource(options: {
         throw pluginError('unavailable', 'Fetch API is not available in this runtime')
       }
 
-      const indexRes = await fetchWithTimeout(fetchFn, classified.indexUrl, timeoutMs)
+      const indexRes = await fetchWithTimeout(fetchFn, classified.indexUrl, timeoutMs, {
+        requirePublicHttps: true
+      })
+      const indexContentLen = indexRes.headers?.get('content-length')
+      if (indexContentLen) {
+        const declaredIndexBytes = Number(indexContentLen)
+        if (Number.isFinite(declaredIndexBytes) && declaredIndexBytes > MAX_WELL_KNOWN_FILE_BYTES) {
+          throw pluginError('too_large', `Well-known index exceeds size limit: ${classified.indexUrl}`)
+        }
+      }
       let indexJson: unknown
       try {
         indexJson = await indexRes.json()
@@ -459,14 +679,26 @@ export async function resolveSource(options: {
       if (!rawSkills || rawSkills.length === 0) {
         throw pluginError('invalid_params', `No skills listed in ${classified.indexUrl}`)
       }
+      if (rawSkills.length > MAX_WELL_KNOWN_SKILLS) {
+        throw pluginError(
+          'too_large',
+          `Well-known index exceeds maximum skill count (${MAX_WELL_KNOWN_SKILLS})`
+        )
+      }
 
       const staged: StagedSkill[] = []
+      const seenSkillNames = new Set<string>()
+      let bundleTotalBytes = 0
+
       for (const entry of rawSkills) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
         const rec = entry as Record<string, unknown>
         if (typeof rec.name !== 'string') continue
         const skillName = validateFolderName(rec.name.trim())
         if (options.skillId && skillName !== options.skillId) continue
+        const seenNameKey = process.platform === 'win32' ? skillName.toLowerCase() : skillName
+        if (seenSkillNames.has(seenNameKey)) continue
+        seenSkillNames.add(seenNameKey)
 
         const rawFiles = Array.isArray(rec.files)
           ? rec.files.filter((f): f is string => typeof f === 'string')
@@ -474,19 +706,42 @@ export async function resolveSource(options: {
         const fileSet = new Set<string>(['SKILL.md'])
         for (const rf of rawFiles) {
           fileSet.add(validateRelativeFilePath(rf))
+          if (fileSet.size > MAX_WELL_KNOWN_FILES_PER_SKILL) {
+            throw pluginError(
+              'too_large',
+              `Well-known skill "${skillName}" exceeds maximum file count (${MAX_WELL_KNOWN_FILES_PER_SKILL})`
+            )
+          }
         }
 
         const targetSkillDir = path.join(stageSkillsRoot, skillName)
+        if (!isWithinRoot(stageSkillsRoot, targetSkillDir, { allowEqual: false })) {
+          throw pluginError('invalid_params', `Path escape blocked for ${skillName}`)
+        }
         await fs.mkdir(targetSkillDir, { recursive: true })
 
         let totalFetchedBytes = 0
         for (const relFile of fileSet) {
           const encodedRel = relFile.split('/').map(encodeURIComponent).join('/')
           const fileUrl = `https://${classified.domain}/.well-known/skills/${encodeURIComponent(skillName)}/${encodedRel}`
-          const fileRes = await fetchWithTimeout(fetchFn, fileUrl, timeoutMs)
+          const fileRes = await fetchWithTimeout(fetchFn, fileUrl, timeoutMs, {
+            requirePublicHttps: true
+          })
+          const contentLenRaw = fileRes.headers?.get('content-length')
+          if (contentLenRaw) {
+            const declaredBytes = Number(contentLenRaw)
+            if (Number.isFinite(declaredBytes) && declaredBytes > MAX_WELL_KNOWN_FILE_BYTES) {
+              throw pluginError('too_large', `Well-known file "${relFile}" exceeds size limit`)
+            }
+          }
           const buf = Buffer.from(await fileRes.arrayBuffer())
           totalFetchedBytes += buf.byteLength
-          if (totalFetchedBytes > MAX_WELL_KNOWN_FILE_BYTES * 8 || buf.byteLength > MAX_WELL_KNOWN_FILE_BYTES) {
+          bundleTotalBytes += buf.byteLength
+          if (
+            buf.byteLength > MAX_WELL_KNOWN_FILE_BYTES ||
+            totalFetchedBytes > MAX_WELL_KNOWN_TOTAL_BYTES ||
+            bundleTotalBytes > MAX_WELL_KNOWN_TOTAL_BYTES
+          ) {
             throw pluginError('too_large', `Well-known skill "${skillName}" exceeds size limit`)
           }
 
@@ -577,8 +832,9 @@ export async function resolveSource(options: {
     for (const item of discovered) {
       const candidateId = path.basename(item.dir)
       if (options.skillId && candidateId !== options.skillId) continue
-      if (seenIds.has(candidateId)) continue
-      seenIds.add(candidateId)
+      const seenKey = process.platform === 'win32' ? candidateId.toLowerCase() : candidateId
+      if (seenIds.has(seenKey)) continue
+      seenIds.add(seenKey)
 
       staged.push(
         await stageDiscoveredSkill({

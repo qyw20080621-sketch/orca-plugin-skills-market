@@ -1,10 +1,9 @@
-import { plugin, read, set, update } from 'orca'
+import { env, plugin, read, set, update } from 'orca'
 import type {
   AgentTargetInfo,
   ConflictPolicy,
   InstalledSkillInfo,
   PluginSettings,
-  SkillRef,
   SkillScope,
   SkillsState
 } from '../protocol.ts'
@@ -16,6 +15,8 @@ import {
   discoverQueryAtom,
   flashAtom,
   installDraftsAtom,
+  installedAgentAtom,
+  langOverrideAtom,
   openInstallKeyAtom,
   openSkillPanelAtom,
   refreshingAtom,
@@ -34,26 +35,181 @@ import {
   type SkillPanelState
 } from './state.ts'
 import { sortByInstalls } from './format.ts'
-import { tr, type Lang } from './i18n.ts'
+import { detectLang, tr, type Lang } from './i18n.ts'
 
-function applyState(next: SkillsState): void {
-  set(stateAtom, next)
+let stateSeq = 0
+let refreshInFlight = 0
+let searchSeq = 0
+let backupsSeq = 0
+const previewSeqByKey = new Map<string, number>()
+const planSeqByKey = new Map<string, number>()
+const contentSeqByKey = new Map<string, number>()
+
+function currentLang(): Lang {
+  return read(langOverrideAtom) ?? detectLang(env.locale)
 }
 
-export async function refreshState(): Promise<void> {
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
+function bumpSeq(map: Map<string, number>, key: string): number {
+  const next = (map.get(key) ?? 0) + 1
+  map.set(key, next)
+  return next
+}
+
+function applyState(next: SkillsState, options?: { bumpSeq?: boolean }): void {
+  if (options?.bumpSeq !== false) {
+    stateSeq += 1
+  }
+  const prev = read(stateAtom)
+  set(stateAtom, next)
+
+  const nextSkillsByKey = new Map<string, InstalledSkillInfo>()
+  for (const sk of next.skills) {
+    nextSkillsByKey.set(skillKey(sk), sk)
+  }
+  const prevHashByKey = new Map<string, string>()
+  if (prev) {
+    for (const sk of prev.skills) {
+      prevHashByKey.set(skillKey(sk), sk.contentHash)
+    }
+  }
+
+  const projectReady = next.workspace.status === 'ready'
+
+  // Prune removed skills from cached panels and invalidate stale content/project scope
+  const currentPanels = read(skillPanelsAtom)
+  let panelsChanged = false
+  const nextPanels: Record<string, SkillPanelState> = {}
+  for (const [k, panel] of Object.entries(currentPanels)) {
+    const sk = nextSkillsByKey.get(k)
+    if (!sk) {
+      panelsChanged = true
+      continue
+    }
+    let updated = panel
+    if (prev && prevHashByKey.get(k) !== sk.contentHash && updated.content) {
+      updated = { ...updated, content: null }
+      panelsChanged = true
+    }
+    if (!projectReady && updated.scope === 'project') {
+      updated = {
+        ...updated,
+        scope: 'global',
+        agents: defaultSyncAgents(next, sk, 'global'),
+        results: null,
+        error: null
+      }
+      panelsChanged = true
+    }
+    nextPanels[k] = updated
+  }
+  if (panelsChanged) {
+    set(skillPanelsAtom, nextPanels)
+  }
+
+  const openSkillKey = read(openSkillPanelAtom)
+  if (openSkillKey && !nextSkillsByKey.has(openSkillKey)) {
+    set(openSkillPanelAtom, null)
+  }
+
+  // Fallback open install drafts from project -> global if workspace ceased to be ready
+  if (!projectReady) {
+    const currentDrafts = read(installDraftsAtom)
+    let draftsChanged = false
+    const nextDrafts: Record<string, InstallDraft> = {}
+    for (const [k, draft] of Object.entries(currentDrafts)) {
+      if (draft.scope === 'project') {
+        bumpSeq(planSeqByKey, k)
+        nextDrafts[k] = {
+          ...draft,
+          scope: 'global',
+          agents: defaultAgentsFor(next, 'global'),
+          plan: null,
+          planError: null,
+          results: null,
+          resultsError: null
+        }
+        draftsChanged = true
+      } else {
+        nextDrafts[k] = draft
+      }
+    }
+    if (draftsChanged) {
+      set(installDraftsAtom, nextDrafts)
+    }
+  }
+
+  // Close stale backup confirmation if backup was deleted/pruned
+  const openBackup = read(backupPanelAtom)
+  if (openBackup && !next.backups.some((b) => b.id === openBackup.id)) {
+    set(backupPanelAtom, null)
+  }
+
+  // Clear stale agent filter if that agent disappeared (e.g. project skills/ root removed)
+  const activeAgentFilter = read(installedAgentAtom)
+  if (activeAgentFilter && !next.agents.some((a) => a.agentId === activeAgentFilter)) {
+    set(installedAgentAtom, null)
+  }
+
+  // Keep cached Discover installed badges synchronized on initial load and after mutations/refreshes
+  const currentSearch = read(searchAtom)
+  if (currentSearch.status === 'ready' && currentSearch.skills.length > 0) {
+    const syncedHits = currentSearch.skills.map((item) => {
+      const matching = next.skills.filter(
+        (installed) =>
+          (installed.sourceSkillId === item.skillId &&
+            (!installed.source || installed.source === item.source)) ||
+          (installed.origin === 'external' && installed.folder === item.skillId)
+      )
+      return {
+        ...item,
+        installed: matching.length > 0,
+        installedScopes: Array.from(new Set(matching.map((m) => m.scope))),
+        installedAgents: Array.from(new Set(matching.map((m) => m.agentId)))
+      }
+    })
+    set(searchAtom, { ...currentSearch, skills: syncedHits })
+  }
+}
+
+export async function loadInitialState(signal?: AbortSignal): Promise<void> {
+  const seq = ++stateSeq
+  try {
+    const next = await plugin.request('skills.getState')
+    if (signal?.aborted || seq !== stateSeq) return
+    applyState(next, { bumpSeq: false })
+    set(loadErrorAtom, null)
+  } catch (error) {
+    if (signal?.aborted || seq !== stateSeq) return
+    set(loadErrorAtom, errText(error))
+  }
+}
+
+export async function refreshState(signal?: AbortSignal): Promise<void> {
+  const seq = ++stateSeq
+  refreshInFlight += 1
   set(refreshingAtom, true)
   set(loadErrorAtom, null)
   try {
     const next = await plugin.request('skills.refresh')
-    set(stateAtom, next)
+    if (signal?.aborted || seq !== stateSeq) return
+    applyState(next, { bumpSeq: false })
   } catch (error) {
+    if (signal?.aborted || seq !== stateSeq) return
     set(loadErrorAtom, errText(error))
   } finally {
-    set(refreshingAtom, false)
+    refreshInFlight = Math.max(0, refreshInFlight - 1)
+    if (refreshInFlight === 0 && !signal?.aborted) {
+      set(refreshingAtom, false)
+    }
   }
 }
 
 export async function runSearch(query: string): Promise<void> {
+  const seq = ++searchSeq
   const trimmed = query.trim()
   set(discoverQueryAtom, trimmed)
   if (!trimmed) {
@@ -63,6 +219,7 @@ export async function runSearch(query: string): Promise<void> {
   set(searchAtom, { status: 'loading', query: trimmed, skills: [], message: null })
   try {
     const result = await plugin.request('skills.search', { query: trimmed, limit: 20 })
+    if (seq !== searchSeq) return
     set(searchAtom, {
       status: 'ready',
       query: result.query,
@@ -70,6 +227,7 @@ export async function runSearch(query: string): Promise<void> {
       message: null
     })
   } catch (error) {
+    if (seq !== searchSeq) return
     set(searchAtom, {
       status: 'error',
       query: trimmed,
@@ -80,15 +238,20 @@ export async function runSearch(query: string): Promise<void> {
 }
 
 export async function loadBackups(): Promise<void> {
+  const seq = ++backupsSeq
   set(backupsLoadingAtom, true)
   set(backupsErrorAtom, null)
   try {
     const result = await plugin.request('skills.listBackups')
+    if (seq !== backupsSeq) return
     update(stateAtom, (prev) => (prev ? { ...prev, backups: result.backups } : prev))
   } catch (error) {
+    if (seq !== backupsSeq) return
     set(backupsErrorAtom, errText(error))
   } finally {
-    set(backupsLoadingAtom, false)
+    if (seq === backupsSeq) {
+      set(backupsLoadingAtom, false)
+    }
   }
 }
 
@@ -140,6 +303,7 @@ export function defaultAgentsFor(
 
 function patchDraft(key: string, patch: Partial<InstallDraft>): void {
   update(installDraftsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     return { ...prev, [key]: { ...current, ...patch } }
@@ -151,6 +315,8 @@ export async function startPreview(
   input: string,
   skillId?: string
 ): Promise<void> {
+  const seq = bumpSeq(previewSeqByKey, key)
+  bumpSeq(planSeqByKey, key)
   const state = read(stateAtom)
   const scope = resolveDefaultScope(state)
   const policy: ConflictPolicy = state?.settings.defaultConflictPolicy ?? 'overwrite'
@@ -174,7 +340,7 @@ export async function startPreview(
 
   const trimmed = input.trim()
   if (!trimmed) {
-    patchDraft(key, { loading: false, error: tr('en', 'sourceRequired') })
+    patchDraft(key, { loading: false, error: tr(currentLang(), 'sourceRequired') })
     return
   }
 
@@ -183,12 +349,14 @@ export async function startPreview(
       'skills.previewSource',
       skillId ? { input: trimmed, skillId } : { input: trimmed }
     )
+    if (previewSeqByKey.get(key) !== seq) return
     patchDraft(key, {
       loading: false,
       preview,
       selectedSkills: preview.skills.map((skill) => skill.skillId)
     })
   } catch (error) {
+    if (previewSeqByKey.get(key) !== seq) return
     patchDraft(key, { loading: false, error: errText(error) })
   }
 }
@@ -199,7 +367,8 @@ export function toggleInstallDrawer(
   skillId?: string
 ): void {
   const openKey = read(openInstallKeyAtom)
-  if (openKey === key && read(installDraftsAtom)[key]) {
+  const drafts = read(installDraftsAtom)
+  if (openKey === key && hasOwn(drafts, key) && drafts[key]) {
     set(openInstallKeyAtom, null)
     return
   }
@@ -218,7 +387,9 @@ export function previewManualSource(input: string): void {
 
 export function setInstallScope(key: string, scope: SkillScope): void {
   const state = read(stateAtom)
+  bumpSeq(planSeqByKey, key)
   update(installDraftsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current || !state) return prev
     const supported = new Set(
@@ -232,36 +403,75 @@ export function setInstallScope(key: string, scope: SkillScope): void {
       [key]: {
         ...current,
         scope,
-        agents: kept.length > 0 ? kept : defaultAgentsFor(state, scope)
+        agents: kept.length > 0 ? kept : defaultAgentsFor(state, scope),
+        plan: null,
+        planError: null,
+        planning: false,
+        results: null,
+        resultsError: null
       }
     }
   })
 }
 
 export function toggleInstallAgent(key: string, agentId: string): void {
+  bumpSeq(planSeqByKey, key)
   update(installDraftsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     const agents = current.agents.includes(agentId)
       ? current.agents.filter((id) => id !== agentId)
       : [...current.agents, agentId]
-    return { ...prev, [key]: { ...current, agents } }
+    return {
+      ...prev,
+      [key]: {
+        ...current,
+        agents,
+        plan: null,
+        planError: null,
+        planning: false,
+        results: null,
+        resultsError: null
+      }
+    }
   })
 }
 
 export function toggleInstallSkill(key: string, skillId: string): void {
+  bumpSeq(planSeqByKey, key)
   update(installDraftsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     const selectedSkills = current.selectedSkills.includes(skillId)
       ? current.selectedSkills.filter((id) => id !== skillId)
       : [...current.selectedSkills, skillId]
-    return { ...prev, [key]: { ...current, selectedSkills } }
+    return {
+      ...prev,
+      [key]: {
+        ...current,
+        selectedSkills,
+        plan: null,
+        planError: null,
+        planning: false,
+        results: null,
+        resultsError: null
+      }
+    }
   })
 }
 
 export function setInstallPolicy(key: string, policy: ConflictPolicy): void {
-  patchDraft(key, { policy, plan: null, results: null })
+  bumpSeq(planSeqByKey, key)
+  patchDraft(key, {
+    policy,
+    plan: null,
+    planError: null,
+    planning: false,
+    results: null,
+    resultsError: null
+  })
 }
 
 function installTargets(draft: InstallDraft): Array<{ scope: SkillScope; agentId: string }> {
@@ -269,7 +479,8 @@ function installTargets(draft: InstallDraft): Array<{ scope: SkillScope; agentId
 }
 
 export async function runPlan(key: string, lang: Lang): Promise<void> {
-  const draft = read(installDraftsAtom)[key]
+  const drafts = read(installDraftsAtom)
+  const draft = hasOwn(drafts, key) ? drafts[key] : undefined
   if (!draft || !draft.preview) return
   if (draft.selectedSkills.length === 0) {
     patchDraft(key, { planError: tr(lang, 'noSkillsSelected') })
@@ -280,22 +491,29 @@ export async function runPlan(key: string, lang: Lang): Promise<void> {
     patchDraft(key, { planError: tr(lang, 'noAgentsSelected') })
     return
   }
+  const seq = bumpSeq(planSeqByKey, key)
+  const previewId = draft.preview.previewId
   patchDraft(key, { planning: true, planError: null, results: null, resultsError: null })
   try {
     const result = await plugin.request('skills.planInstall', {
-      previewId: draft.preview.previewId,
+      previewId,
       selectedSkills: draft.selectedSkills,
       targets,
       conflictPolicy: draft.policy
     })
+    const latestMap = read(installDraftsAtom)
+    const latest = hasOwn(latestMap, key) ? latestMap[key] : undefined
+    if (planSeqByKey.get(key) !== seq || latest?.preview?.previewId !== previewId) return
     patchDraft(key, { planning: false, plan: result.plans })
   } catch (error) {
+    if (planSeqByKey.get(key) !== seq) return
     patchDraft(key, { planning: false, planError: errText(error) })
   }
 }
 
 export async function runInstall(key: string, lang: Lang): Promise<void> {
-  const draft = read(installDraftsAtom)[key]
+  const drafts = read(installDraftsAtom)
+  const draft = hasOwn(drafts, key) ? drafts[key] : undefined
   if (!draft || !draft.preview) return
   if (draft.selectedSkills.length === 0) {
     patchDraft(key, { resultsError: tr(lang, 'noSkillsSelected') })
@@ -306,18 +524,28 @@ export async function runInstall(key: string, lang: Lang): Promise<void> {
     patchDraft(key, { resultsError: tr(lang, 'noAgentsSelected') })
     return
   }
-  patchDraft(key, { installing: true, resultsError: null })
+  const previewId = draft.preview.previewId
+  bumpSeq(planSeqByKey, key)
+  patchDraft(key, { installing: true, planning: false, resultsError: null })
   try {
     const result = await plugin.request('skills.install', {
-      previewId: draft.preview.previewId,
+      previewId,
       selectedSkills: draft.selectedSkills,
       targets,
       conflictPolicy: draft.policy
     })
     applyState(result.state)
-    patchDraft(key, { installing: false, results: result.results, plan: null })
+    const latestMap = read(installDraftsAtom)
+    const latest = hasOwn(latestMap, key) ? latestMap[key] : undefined
+    if (latest?.preview?.previewId === previewId) {
+      patchDraft(key, { installing: false, results: result.results, plan: null })
+    }
   } catch (error) {
-    patchDraft(key, { installing: false, resultsError: errText(error) })
+    const latestMap = read(installDraftsAtom)
+    const latest = hasOwn(latestMap, key) ? latestMap[key] : undefined
+    if (latest?.preview?.previewId === previewId) {
+      patchDraft(key, { installing: false, resultsError: errText(error) })
+    }
   }
 }
 
@@ -325,14 +553,19 @@ export async function runInstall(key: string, lang: Lang): Promise<void> {
 
 function patchPanel(key: string, patch: Partial<SkillPanelState>): void {
   update(skillPanelsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     return { ...prev, [key]: { ...current, ...patch } }
   })
 }
 
-function defaultSyncAgents(state: SkillsState | null, skill: InstalledSkillInfo): string[] {
-  const scope = resolveDefaultScope(state)
+function defaultSyncAgents(
+  state: SkillsState | null,
+  skill: InstalledSkillInfo,
+  scopeOverride?: SkillScope
+): string[] {
+  const scope = scopeOverride ?? resolveDefaultScope(state)
   const agents = defaultAgentsFor(state, scope)
   const filtered = agents.filter(
     (agentId) => !(scope === skill.scope && agentId === skill.agentId)
@@ -346,22 +579,42 @@ export function openSkillPanel(
 ): void {
   const key = skillKey(skill)
   const openKey = read(openSkillPanelAtom)
-  const existing = read(skillPanelsAtom)[key]
+  const panels = read(skillPanelsAtom)
+  const existing = hasOwn(panels, key) ? panels[key] : undefined
   if (openKey === key && existing?.mode === mode) {
     set(openSkillPanelAtom, null)
     return
   }
   const state = read(stateAtom)
+  const projectReady = state?.workspace.status === 'ready'
+  const fallbackScope = resolveDefaultScope(state)
+  const reusedScope: SkillScope =
+    existing && (existing.scope !== 'project' || projectReady) ? existing.scope : fallbackScope
+  const reusedAgents =
+    existing && reusedScope === existing.scope
+      ? existing.agents
+      : defaultSyncAgents(state, skill, reusedScope)
+
   const next: SkillPanelState = existing
-    ? { ...existing, mode, error: null, message: null, force: false }
+    ? {
+        ...existing,
+        mode,
+        busy: false,
+        error: null,
+        message: null,
+        results: null,
+        force: false,
+        scope: reusedScope,
+        agents: reusedAgents
+      }
     : {
         mode,
         loading: false,
         busy: false,
         error: null,
         content: null,
-        scope: resolveDefaultScope(state),
-        agents: defaultSyncAgents(state, skill),
+        scope: fallbackScope,
+        agents: defaultSyncAgents(state, skill, fallbackScope),
         policy: state?.settings.defaultConflictPolicy ?? 'overwrite',
         force: false,
         results: null,
@@ -381,12 +634,21 @@ export function closeSkillPanel(): void {
 
 export async function loadSkillContent(skill: InstalledSkillInfo): Promise<void> {
   const key = skillKey(skill)
+  const seq = bumpSeq(contentSeqByKey, key)
   patchPanel(key, { loading: true, error: null })
   try {
     const content = await plugin.request('skills.readContent', skillRef(skill))
+    if (contentSeqByKey.get(key) !== seq) return
     patchPanel(key, { loading: false, content })
   } catch (error) {
-    patchPanel(key, { loading: false, error: errText(error) })
+    if (contentSeqByKey.get(key) !== seq) return
+    const panelsMap = read(skillPanelsAtom)
+    const current = hasOwn(panelsMap, key) ? panelsMap[key] : undefined
+    if (current?.mode === 'view') {
+      patchPanel(key, { loading: false, error: errText(error) })
+    } else {
+      patchPanel(key, { loading: false })
+    }
   }
 }
 
@@ -394,6 +656,7 @@ export function setSkillScope(skill: InstalledSkillInfo, scope: SkillScope): voi
   const key = skillKey(skill)
   const state = read(stateAtom)
   update(skillPanelsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     const supported = new Set(
@@ -407,7 +670,9 @@ export function setSkillScope(skill: InstalledSkillInfo, scope: SkillScope): voi
       [key]: {
         ...current,
         scope,
-        agents: kept.length > 0 ? kept : defaultSyncAgents(state, skill)
+        agents: kept.length > 0 ? kept : defaultSyncAgents(state, skill, scope),
+        results: null,
+        error: null
       }
     }
   })
@@ -416,17 +681,18 @@ export function setSkillScope(skill: InstalledSkillInfo, scope: SkillScope): voi
 export function toggleSkillAgent(skill: InstalledSkillInfo, agentId: string): void {
   const key = skillKey(skill)
   update(skillPanelsAtom, (prev) => {
+    if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
     const agents = current.agents.includes(agentId)
       ? current.agents.filter((id) => id !== agentId)
       : [...current.agents, agentId]
-    return { ...prev, [key]: { ...current, agents, results: null } }
+    return { ...prev, [key]: { ...current, agents, results: null, error: null } }
   })
 }
 
 export function setSkillPolicy(skill: InstalledSkillInfo, policy: ConflictPolicy): void {
-  patchPanel(skillKey(skill), { policy, results: null })
+  patchPanel(skillKey(skill), { policy, results: null, error: null })
 }
 
 export function setSkillForce(skill: InstalledSkillInfo, force: boolean): void {
@@ -435,7 +701,8 @@ export function setSkillForce(skill: InstalledSkillInfo, force: boolean): void {
 
 export async function runSync(skill: InstalledSkillInfo, lang: Lang): Promise<void> {
   const key = skillKey(skill)
-  const panel = read(skillPanelsAtom)[key]
+  const panels = read(skillPanelsAtom)
+  const panel = hasOwn(panels, key) ? panels[key] : undefined
   if (!panel) return
   const targets = panel.agents.map((agentId) => ({ scope: panel.scope, agentId }))
   if (targets.length === 0) {
@@ -470,6 +737,7 @@ export async function performUpdate(
       force
     })
     applyState(result.state)
+    patchPanel(key, { busy: false, force: false, error: null, content: null })
     const text = result.changed
       ? result.backupId
         ? tr(lang, 'updateDone', { backup: result.backupId })
@@ -497,6 +765,12 @@ export async function performUninstall(
       force
     })
     applyState(result.state)
+    update(skillPanelsAtom, (prev) => {
+      if (!hasOwn(prev, key)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
     set(flashAtom, {
       tone: 'success',
       text: tr(lang, 'uninstalled', { backup: result.backupId })
@@ -523,7 +797,7 @@ export function closeBackupPanel(): void {
 }
 
 export function setBackupForce(force: boolean): void {
-  update(backupPanelAtom, (prev) => (prev ? { ...prev, force } : prev))
+  update(backupPanelAtom, (prev) => (prev ? { ...prev, force, error: null } : prev))
 }
 
 function patchBackupPanel(patch: {
@@ -537,32 +811,45 @@ function patchBackupPanel(patch: {
 export async function confirmRestoreBackup(lang: Lang): Promise<void> {
   const panel = read(backupPanelAtom)
   if (!panel) return
+  const targetId = panel.id
   patchBackupPanel({ busy: true, error: null, message: null })
   try {
     const result = await plugin.request('skills.restoreBackup', {
-      backupId: panel.id,
+      backupId: targetId,
       force: panel.force
     })
     applyState(result.state)
-    const message = tr(lang, 'restoreDone', { path: result.targetPath })
-    patchBackupPanel({ busy: false, message })
+    const baseMsg = tr(lang, 'restoreDone', { path: result.targetPath })
+    const message = result.preRestoreBackupId
+      ? `${baseMsg} · ${tr(lang, 'restorePreBackup', { backup: result.preRestoreBackupId })}`
+      : baseMsg
+    if (read(backupPanelAtom)?.id === targetId) {
+      patchBackupPanel({ busy: false, message })
+    }
     set(flashAtom, { tone: 'success', text: message })
   } catch (error) {
-    patchBackupPanel({ busy: false, error: errText(error) })
+    if (read(backupPanelAtom)?.id === targetId) {
+      patchBackupPanel({ busy: false, error: errText(error) })
+    }
   }
 }
 
 export async function confirmDeleteBackup(lang: Lang): Promise<void> {
   const panel = read(backupPanelAtom)
   if (!panel) return
+  const targetId = panel.id
   patchBackupPanel({ busy: true, error: null })
   try {
-    const result = await plugin.request('skills.deleteBackup', { backupId: panel.id })
+    const result = await plugin.request('skills.deleteBackup', { backupId: targetId })
     update(stateAtom, (prev) => (prev ? { ...prev, backups: result.backups } : prev))
-    set(backupPanelAtom, null)
+    if (read(backupPanelAtom)?.id === targetId) {
+      set(backupPanelAtom, null)
+    }
     set(flashAtom, { tone: 'success', text: tr(lang, 'deleteDone') })
   } catch (error) {
-    patchBackupPanel({ busy: false, error: errText(error) })
+    if (read(backupPanelAtom)?.id === targetId) {
+      patchBackupPanel({ busy: false, error: errText(error) })
+    }
   }
 }
 

@@ -163,8 +163,8 @@ export function classifyWorkspace(
     return {
       status: 'none',
       workspaceId: context.workspaceId ?? null,
-      displayName: context.displayName,
-      branch: context.branch,
+      displayName: context.displayName ?? null,
+      branch: context.branch ?? null,
       path: null,
       hostId: null,
       reason: 'Focused workspace path is unavailable. Global skills remain available.'
@@ -176,8 +176,8 @@ export function classifyWorkspace(
     return {
       status: isWslHost ? 'wsl' : 'remote',
       workspaceId: matched.id,
-      displayName: context.displayName,
-      branch: matched.branch ?? context.branch,
+      displayName: context.displayName ?? matched.name ?? null,
+      branch: matched.branch ?? context.branch ?? null,
       path: matched.path,
       hostId: matched.hostId,
       reason: isWslHost
@@ -190,10 +190,10 @@ export function classifyWorkspace(
     return {
       status: 'wsl',
       workspaceId: matched.id,
-      displayName: context.displayName,
-      branch: matched.branch ?? context.branch,
+      displayName: context.displayName ?? matched.name ?? null,
+      branch: matched.branch ?? context.branch ?? null,
       path: matched.path,
-      hostId: matched.hostId,
+      hostId: matched.hostId ?? null,
       reason: 'WSL path detected; project filesystem scanning is disabled. Global skills remain available.'
     }
   }
@@ -202,10 +202,10 @@ export function classifyWorkspace(
     return {
       status: 'home',
       workspaceId: matched.id,
-      displayName: context.displayName,
-      branch: matched.branch ?? context.branch,
+      displayName: context.displayName ?? matched.name ?? null,
+      branch: matched.branch ?? context.branch ?? null,
       path: matched.path,
-      hostId: matched.hostId,
+      hostId: matched.hostId ?? null,
       reason: 'Home directory workspace focused; project scope disabled to avoid duplicate scanning. Global skills remain available.'
     }
   }
@@ -213,8 +213,8 @@ export function classifyWorkspace(
   return {
     status: 'ready',
     workspaceId: matched.id,
-    displayName: context.displayName,
-    branch: matched.branch ?? context.branch,
+    displayName: context.displayName ?? matched.name ?? null,
+    branch: matched.branch ?? context.branch ?? null,
     path: matched.path,
     hostId: matched.hostId ?? 'local',
     reason: null
@@ -312,7 +312,12 @@ async function scanSkillRoot(options: {
   }
 
   const results: InstalledSkillInfo[] = []
-  const dirEntries = await fs.readdir(rootPath, { withFileTypes: true })
+  let dirEntries: import('node:fs').Dirent[]
+  try {
+    dirEntries = await fs.readdir(rootPath, { withFileTypes: true })
+  } catch {
+    return []
+  }
   dirEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
   for (const entry of dirEntries) {
@@ -335,13 +340,7 @@ async function scanSkillRoot(options: {
     const skillMdPath = path.join(skillPath, 'SKILL.md')
     if (!(await pathExists(skillMdPath))) continue
 
-    let rawMd = ''
-    try {
-      rawMd = await fs.readFile(skillMdPath, 'utf8')
-    } catch {
-      continue
-    }
-
+    // Validate & hash the directory FIRST so escaping symlinks (including SKILL.md) are rejected before reading.
     let hashInfo: Awaited<ReturnType<typeof hashSkillDirectory>>
     try {
       hashInfo = await hashSkillDirectory(skillPath)
@@ -349,8 +348,19 @@ async function scanSkillRoot(options: {
       continue
     }
 
+    const skillMdFile = hashInfo.files.find((f) => f.relPosixPath === 'SKILL.md')
+    if (!skillMdFile) continue
+
+    let rawMd = ''
+    try {
+      rawMd = await fs.readFile(skillMdFile.absPath, 'utf8')
+    } catch {
+      continue
+    }
+
     const parsed = parseSkillMarkdown(rawMd)
-    const ledgerEntry = ledger.get(scope, agentId, entry.name)
+    const ledgerEntry =
+      isSystemRoot || readOnlyRoot ? undefined : ledger.get(scope, agentId, entry.name)
 
     let origin: SkillOrigin
     let readOnly = readOnlyRoot

@@ -1,5 +1,6 @@
 import type { JsonValue, StorageApi } from 'orca'
 import type { SkillScope, SourceKind } from '../protocol.ts'
+import { isPrototypeKey } from './fs-safe.ts'
 
 export const LEDGER_STORAGE_KEY = 'skills.ledger.v1'
 
@@ -34,11 +35,17 @@ function isLedgerEntry(val: unknown): val is LedgerEntry {
     typeof r.scope === 'string' &&
     VALID_SCOPES.has(r.scope) &&
     typeof r.agentId === 'string' &&
+    r.agentId.length > 0 &&
+    !isPrototypeKey(r.agentId) &&
     typeof r.folder === 'string' &&
+    r.folder.length > 0 &&
+    !isPrototypeKey(r.folder) &&
     typeof r.source === 'string' &&
     typeof r.sourceKind === 'string' &&
     VALID_KINDS.has(r.sourceKind) &&
     typeof r.skillId === 'string' &&
+    r.skillId.length > 0 &&
+    !isPrototypeKey(r.skillId) &&
     typeof r.contentHash === 'string' &&
     typeof r.installedAt === 'string' &&
     typeof r.updatedAt === 'string'

@@ -7,8 +7,8 @@ import { afterEach, assert, beforeEach, describe, test } from 'orca/testing'
 import type { FocusedWorkspaceContext, WorkspaceRow } from './agents.ts'
 import { SkillsEngine } from './engine.ts'
 import { parseSkillMarkdown } from './frontmatter.ts'
-import { hashSkillDirectory, validateFolderName } from './fs-safe.ts'
-import { type FetchLike } from './sources.ts'
+import { hashSkillDirectory, isWithinRoot, validateFolderName, validateRelativeFilePath } from './fs-safe.ts'
+import { classifySourceInput, type FetchLike } from './sources.ts'
 
 function createMemoryStorage(initial?: Record<string, JsonValue>): StorageApi {
   const map = new Map<string, JsonValue>(Object.entries(initial ?? {}))
@@ -693,5 +693,306 @@ describe('SkillsEngine isolated lifecycle', () => {
       conflictPolicy: 'overwrite'
     })
     assert.equal(selfInstall.results[0]?.status, 'blocked')
+  })
+
+  test('blocks git/SSH option injection, unsafe schemes, private well-known hosts, and cleans up temp clone dir', async () => {
+    const unsafeInputs = [
+      '--upload-pack=evil',
+      'git@-oProxyCommand=calc:org/repo.git',
+      'ssh://-oProxyCommand=calc/org/repo.git',
+      'ssh://-user@github.com/org/repo.git',
+      'ext::sh -c evil',
+      'fd::3',
+      'file:///tmp/repo',
+      'http://github.com/org/repo.git',
+      'git://github.com/org/repo.git',
+      '-owner/repo',
+      'owner/-repo',
+      'owner/.git',
+      '__proto__/repo',
+      'https://user:pass@github.com/org/repo.git',
+      'https://localhost/',
+      'https://127.0.0.1/.well-known/skills/index.json',
+      'http://open.feishu.cn/.well-known/skills/index.json',
+      'bad..domain.example'
+    ]
+    for (const bad of unsafeInputs) {
+      assert.throws(
+        () => classifySourceInput(bad),
+        (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+      )
+    }
+
+    assert.equal(classifySourceInput('git@github.com:acme/skills.git').kind, 'git')
+    assert.equal(classifySourceInput('ssh://git@github.com/acme/skills.git').kind, 'git')
+    assert.equal(classifySourceInput('https://github.com/acme/skills.git').kind, 'git')
+
+    // Verify temp clone repo dir is removed immediately after staging & GIT_ALLOW_PROTOCOL is set
+    let clonedRepoDir = ''
+    const gitEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      execGit: async (args, opts) => {
+        assert.equal(opts.env.GIT_TERMINAL_PROMPT, '0')
+        assert.equal(opts.env.GIT_ALLOW_PROTOCOL, 'https:ssh')
+        clonedRepoDir = args[5]
+        await writeSkillDir(
+          path.join(clonedRepoDir, 'demo-skill'),
+          '---\nname: demo-skill\ndescription: Demo\n---\n# Demo'
+        )
+        return { stdout: '', stderr: '' }
+      }
+    })
+    try {
+      const preview = await gitEngine.previewSource({ input: 'acme/demo' })
+      assert.equal(preview.skills.length, 1)
+      await assert.rejects(() => fs.stat(clonedRepoDir))
+    } finally {
+      await gitEngine.dispose()
+    }
+  })
+
+  test('protects Codex .system and Cursor skills-cursor against install/sync overwrite and allows rename', async () => {
+    await writeSkillDir(
+      path.join(codexHome, 'skills', '.system', 'skill-creator'),
+      '---\nname: skill-creator\ndescription: System codex skill\n---\nsystem'
+    )
+    await writeSkillDir(
+      path.join(homeDir, '.cursor', 'skills-cursor', 'cursor-help'),
+      '---\nname: cursor-help\ndescription: System cursor skill\n---\nsystem'
+    )
+
+    const srcDir = path.join(tmpRoot, 'incoming')
+    await writeSkillDir(
+      path.join(srcDir, 'skill-creator'),
+      '---\nname: skill-creator\ndescription: Attempt overwrite\n---\nnew'
+    )
+    await writeSkillDir(
+      path.join(srcDir, 'cursor-help'),
+      '---\nname: cursor-help\ndescription: Attempt overwrite\n---\nnew'
+    )
+
+    const preview = await engine.previewSource({ input: srcDir })
+    const overwritePlan = await engine.planInstall({
+      previewId: preview.previewId,
+      selectedSkills: ['skill-creator'],
+      targets: [{ scope: 'global', agentId: 'codex' }],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(overwritePlan.plans[0]?.action, 'blocked')
+
+    const cursorOverwrite = await engine.install({
+      previewId: preview.previewId,
+      selectedSkills: ['cursor-help'],
+      targets: [{ scope: 'global', agentId: 'cursor' }],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(cursorOverwrite.results[0]?.status, 'blocked')
+
+    // Rename policy preserves system skill and installs alongside under -2 suffix
+    const codexRename = await engine.install({
+      previewId: preview.previewId,
+      selectedSkills: ['skill-creator'],
+      targets: [{ scope: 'global', agentId: 'codex' }],
+      conflictPolicy: 'rename'
+    })
+    assert.equal(codexRename.results[0]?.status, 'renamed')
+    assert.equal(codexRename.results[0]?.folder, 'skill-creator-2')
+  })
+
+  test('blocks prototype keys, invalid conflictPolicy, illegal Windows file segments, and intra-batch collisions', async () => {
+    assert.throws(() => validateFolderName('bad*name'))
+    assert.throws(() => validateRelativeFilePath('dir/CON.txt'))
+    assert.throws(() => validateRelativeFilePath('dir/trail.'))
+    assert.throws(() => validateRelativeFilePath('dir/bad?file.md'))
+    assert.equal(isWithinRoot(tmpRoot, path.join(tmpRoot, '..allowed-file')), true)
+    assert.equal(isWithinRoot(tmpRoot, path.join(tmpRoot, '..', 'outside')), false)
+
+    await assert.rejects(
+      () => engine.readContent({ scope: 'global', agentId: '__proto__', folder: 'x' }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+    await assert.rejects(
+      () => engine.previewSource({ input: 'acme/skills', skillId: 'constructor' }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+
+    const saved = await engine.saveSettings({
+      defaultAgents: ['__proto__', 'constructor', 'prototype', 'codex', 'codex']
+    })
+    assert.deepEqual(saved.settings.defaultAgents, ['codex'])
+
+    const multiDir = path.join(tmpRoot, 'multi-src')
+    await writeSkillDir(path.join(multiDir, 'skill-a'), '---\nname: skill-a\n---\na')
+    await writeSkillDir(path.join(multiDir, 'skill-b'), '---\nname: skill-b\n---\nb')
+    const preview = await engine.previewSource({ input: multiDir })
+
+    await assert.rejects(
+      () =>
+        engine.planInstall({
+          previewId: preview.previewId,
+          selectedSkills: ['skill-a'],
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'invalid-policy' as unknown as 'overwrite'
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+
+    // Intra-batch collision when two skills target the exact same folderName
+    const batchPlan = await engine.planInstall({
+      previewId: preview.previewId,
+      selectedSkills: ['skill-a', 'skill-b'],
+      targets: [{ scope: 'global', agentId: 'universal', folderName: 'shared-dest' }],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(batchPlan.plans[0]?.action, 'install')
+    assert.equal(batchPlan.plans[1]?.action, 'blocked')
+  })
+
+  test('chunks large backups safely across storage keys, restores byte-exact, cleans up chunks, and preserves IPC JSON cleanliness', async () => {
+    // Create a 300 KiB binary payload (> 192 KiB chunk threshold)
+    const largeBinary = crypto.randomBytes(300 * 1024)
+    const skillPath = path.join(homeDir, '.agents', 'skills', 'big-skill')
+    await writeSkillDir(skillPath, '---\nname: big-skill\ndescription: Large skill\n---\n# Big', {
+      'assets/weights.bin': largeBinary
+    })
+
+    // Verify JSON round-trip cleanliness on getState & readContent (no undefined properties)
+    const st = await engine.getState()
+    assert.deepEqual(JSON.parse(JSON.stringify(st)), st)
+    const content = await engine.readContent({
+      scope: 'global',
+      agentId: 'universal',
+      folder: 'big-skill'
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(content)), content)
+
+    // Uninstall creates a chunked backup
+    const removed = await engine.uninstall({
+      scope: 'global',
+      agentId: 'universal',
+      folder: 'big-skill'
+    })
+    const keysAfterBackup = await storage.keys()
+    assert.ok(keysAfterBackup.some((k) => k.includes(`${removed.backupId}.chunk.0`)))
+
+    // Restore verifies byte-for-byte equality
+    const restored = await engine.restoreBackup({ backupId: removed.backupId })
+    assert.equal(restored.restored, true)
+    const restoredBytes = await fs.readFile(path.join(skillPath, 'assets', 'weights.bin'))
+    assert.equal(Buffer.compare(restoredBytes, largeBinary), 0)
+
+    // Delete backup removes manifest AND all chunk keys
+    await engine.deleteBackup({ backupId: removed.backupId })
+    const keysAfterDelete = await storage.keys()
+    assert.equal(
+      keysAfterDelete.some((k) => k.includes(removed.backupId)),
+      false
+    )
+
+    // Synced external skill can be updated cleanly from its local sync origin
+    await engine.sync({
+      from: { scope: 'global', agentId: 'universal', folder: 'big-skill' },
+      targets: [{ scope: 'global', agentId: 'codex' }],
+      conflictPolicy: 'overwrite'
+    })
+    await fs.writeFile(
+      path.join(skillPath, 'SKILL.md'),
+      '---\nname: big-skill\ndescription: Updated\n---\n# Big v2',
+      'utf8'
+    )
+    const syncUpdate = await engine.update({
+      scope: 'global',
+      agentId: 'codex',
+      folder: 'big-skill'
+    })
+    assert.equal(syncUpdate.updated, true)
+    assert.equal(syncUpdate.changed, true)
+  })
+
+  test('blocks well-known SSRF redirects, enforces case-insensitive system protection on win32, and preserves ledger on partial install failure', async () => {
+    // 1. Well-known SSRF redirect to private IP is rejected
+    const ssrfFetch: FetchLike = async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://169.254.169.254/latest/meta-data/',
+      async json() {
+        return { skills: [{ name: 'ok', files: ['SKILL.md'] }] }
+      },
+      async arrayBuffer() {
+        return new ArrayBuffer(0)
+      }
+    })
+    const ssrfEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      homeDir,
+      env: { CODEX_HOME: codexHome, CLAUDE_CONFIG_DIR: claudeDir, XDG_CONFIG_HOME: xdgConfig },
+      stageParentDir: stageDir,
+      fetchFn: ssrfFetch
+    })
+    try {
+      await assert.rejects(
+        () => ssrfEngine.previewSource({ input: 'redirect.example' }),
+        (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+      )
+    } finally {
+      await ssrfEngine.dispose()
+    }
+
+    // 2. Case-insensitive Codex .system protection on Windows
+    if (process.platform === 'win32') {
+      await writeSkillDir(
+        path.join(codexHome, 'skills', '.system', 'skill-creator'),
+        '---\nname: skill-creator\ndescription: Builtin\n---\nsys'
+      )
+      const incoming = path.join(tmpRoot, 'case-src')
+      await writeSkillDir(
+        path.join(incoming, 'SKILL-CREATOR'),
+        '---\nname: SKILL-CREATOR\ndescription: Case bypass attempt\n---\nnew'
+      )
+      const pv = await engine.previewSource({ input: incoming })
+      const plan = await engine.planInstall({
+        previewId: pv.previewId,
+        selectedSkills: ['SKILL-CREATOR'],
+        targets: [{ scope: 'global', agentId: 'codex' }],
+        conflictPolicy: 'overwrite'
+      })
+      assert.equal(plan.plans[0]?.action, 'blocked')
+    }
+
+    // 3. Partial batch failure still persists ledger for succeeded target
+    const src = path.join(tmpRoot, 'partial-src')
+    await writeSkillDir(
+      path.join(src, 'good-skill'),
+      '---\nname: good-skill\ndescription: Good\n---\n# Good'
+    )
+    // Make claude's existing folder a plain file so backup snapshot fails on overwrite
+    const claudeSkillsRoot = path.join(claudeDir, 'skills')
+    await fs.mkdir(claudeSkillsRoot, { recursive: true })
+    await fs.writeFile(path.join(claudeSkillsRoot, 'good-skill'), 'not-a-directory', 'utf8')
+
+    const pv = await engine.previewSource({ input: src })
+    const res = await engine.install({
+      previewId: pv.previewId,
+      selectedSkills: ['good-skill'],
+      targets: [
+        { scope: 'global', agentId: 'universal' },
+        { scope: 'global', agentId: 'claude' }
+      ],
+      conflictPolicy: 'overwrite'
+    })
+    assert.equal(res.results[0]?.status, 'installed')
+    assert.equal(res.results[1]?.status, 'failed')
+    const installedUniversal = res.state.skills.find(
+      (s) => s.scope === 'global' && s.agentId === 'universal' && s.folder === 'good-skill'
+    )
+    assert.equal(installedUniversal?.origin, 'managed')
   })
 })

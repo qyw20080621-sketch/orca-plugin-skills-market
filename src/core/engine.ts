@@ -40,7 +40,9 @@ import { pluginError } from './errors.ts'
 import { parseSkillMarkdown } from './frontmatter.ts'
 import {
   copySkillDirectory,
+  isPrototypeKey,
   isWithinRoot,
+  normalizePathForComparison,
   pathExists,
   removeDirSafe,
   validateFolderName,
@@ -91,6 +93,36 @@ export type SkillsEngineDeps = {
   log?: (message: string) => void
 }
 
+const VALID_CONFLICT_POLICIES = new Set<string>(['skip', 'rename', 'overwrite'])
+const SAFE_AGENT_ID_RE = /^[a-z0-9_-]+$/i
+
+function assertValidAgentId(agentId: unknown): string {
+  if (
+    typeof agentId !== 'string' ||
+    !agentId ||
+    isPrototypeKey(agentId) ||
+    !SAFE_AGENT_ID_RE.test(agentId)
+  ) {
+    throw pluginError('invalid_params', `Invalid agentId: ${String(agentId)}`)
+  }
+  return agentId
+}
+
+function assertValidConflictPolicy(policy: unknown): ConflictPolicy {
+  if (typeof policy !== 'string' || !VALID_CONFLICT_POLICIES.has(policy)) {
+    throw pluginError('invalid_params', `Invalid conflictPolicy: ${String(policy)}`)
+  }
+  return policy as ConflictPolicy
+}
+
+function normalizeFolderKey(folder: string): string {
+  return process.platform === 'win32' ? folder.toLowerCase() : folder
+}
+
+function skillMapKey(scope: SkillScope, agentId: string, folder: string): string {
+  return `${scope}:${agentId}:${normalizeFolderKey(folder)}`
+}
+
 function sanitizeSettings(raw: unknown): PluginSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ...DEFAULT_SETTINGS, defaultAgents: [...DEFAULT_SETTINGS.defaultAgents] }
@@ -103,9 +135,13 @@ function sanitizeSettings(raw: unknown): PluginSettings {
     r.defaultConflictPolicy === 'overwrite'
       ? r.defaultConflictPolicy
       : 'overwrite'
-  const defaultAgents = Array.isArray(r.defaultAgents)
-    ? r.defaultAgents.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+  const rawAgents = Array.isArray(r.defaultAgents)
+    ? r.defaultAgents
+        .filter((a): a is string => typeof a === 'string')
+        .map((a) => a.trim())
+        .filter((a) => a.length > 0 && !isPrototypeKey(a) && SAFE_AGENT_ID_RE.test(a))
     : [...DEFAULT_SETTINGS.defaultAgents]
+  const defaultAgents = Array.from(new Set(rawAgents))
   const rawMax = typeof r.maxBackups === 'number' ? Math.floor(r.maxBackups) : DEFAULT_MAX_BACKUPS
   const maxBackups = Math.max(1, Math.min(100, Number.isFinite(rawMax) ? rawMax : DEFAULT_MAX_BACKUPS))
 
@@ -233,7 +269,9 @@ export class SkillsEngine {
   async saveSettings(partial: Partial<PluginSettings>): Promise<{ settings: PluginSettings }> {
     return this.serialize(async () => {
       const current = await this.loadSettings()
-      const merged = sanitizeSettings({ ...current, ...partial })
+      const safePartial =
+        partial && typeof partial === 'object' && !Array.isArray(partial) ? partial : {}
+      const merged = sanitizeSettings({ ...current, ...safePartial })
       await this.deps.storage.set(SETTINGS_STORAGE_KEY, merged as unknown as JsonValue)
       this.notify('settings')
       return { settings: merged }
@@ -280,6 +318,9 @@ export class SkillsEngine {
   }): Promise<PreviewSourceResult> {
     if (!input || typeof input.input !== 'string' || !input.input.trim()) {
       throw pluginError('invalid_params', 'Source input is required')
+    }
+    if (input.skillId !== undefined) {
+      validateFolderName(input.skillId)
     }
 
     const workspace = await this.resolveWorkspaceInfo()
@@ -343,9 +384,7 @@ export class SkillsEngine {
     if (!ref || (ref.scope !== 'global' && ref.scope !== 'project')) {
       throw pluginError('invalid_params', 'Invalid skill scope')
     }
-    if (typeof ref.agentId !== 'string' || !ref.agentId) {
-      throw pluginError('invalid_params', 'Invalid agentId')
-    }
+    assertValidAgentId(ref.agentId)
     if (ref.folder !== '.system') {
       validateFolderName(ref.folder)
     }
@@ -365,7 +404,11 @@ export class SkillsEngine {
     }
 
     const entries = await walkSkillEntries(match.skillPath)
-    const skillMd = await fs.readFile(path.join(match.skillPath, 'SKILL.md'), 'utf8')
+    const skillMdEntry = entries.find((e) => e.relPosixPath === 'SKILL.md')
+    if (!skillMdEntry) {
+      throw pluginError('unavailable', `SKILL.md not found in ${ref.scope}/${ref.agentId}/${ref.folder}`)
+    }
+    const skillMd = await fs.readFile(skillMdEntry.absPath, 'utf8')
     const parsed = parseSkillMarkdown(skillMd)
 
     return {
@@ -421,18 +464,38 @@ export class SkillsEngine {
     state: SkillsState
     fromRef?: SkillRef
   }): Promise<InstallPlanItem[]> {
-    const { skillItems, targets, conflictPolicy, state, fromRef } = options
+    const { skillItems, targets, state, fromRef } = options
+    const conflictPolicy = assertValidConflictPolicy(options.conflictPolicy)
     const plans: InstallPlanItem[] = []
     const existingByKey = new Map<string, InstalledSkillInfo>()
     for (const sk of state.skills) {
-      existingByKey.set(`${sk.scope}:${sk.agentId}:${sk.folder}`, sk)
+      const k = skillMapKey(sk.scope, sk.agentId, sk.folder)
+      const prev = existingByKey.get(k)
+      // Never let a writable entry mask a read-only/system entry under the same key
+      if (!prev || sk.readOnly || sk.origin === 'system') {
+        existingByKey.set(k, sk)
+      }
+    }
+    const plannedPaths = new Set<string>()
+
+    const findAvailableRename = async (rootPath: string, folder: string): Promise<string> => {
+      for (let n = 2; n <= 999; n++) {
+        const tryName = `${folder}-${n}`
+        const tryPath = path.join(rootPath, tryName)
+        const normTry = normalizePathForComparison(tryPath)
+        if (!plannedPaths.has(normTry) && !(await pathExists(tryPath))) {
+          return tryName
+        }
+      }
+      return ''
     }
 
     for (const skill of skillItems) {
       for (const target of targets) {
-        if (target.scope !== 'global' && target.scope !== 'project') {
-          throw pluginError('invalid_params', `Invalid target scope: ${String(target.scope)}`)
+        if (!target || (target.scope !== 'global' && target.scope !== 'project')) {
+          throw pluginError('invalid_params', `Invalid target scope: ${String(target?.scope)}`)
         }
+        assertValidAgentId(target.agentId)
         const folder = validateFolderName(target.folderName ?? skill.defaultFolder)
         const { rootPath, reason } = this.getTargetRoot(state.agents, state.workspace, target)
 
@@ -457,12 +520,13 @@ export class SkillsEngine {
         if (!isWithinRoot(rootPath, candidatePath, { allowEqual: false })) {
           throw pluginError('invalid_params', `Invalid target folder path: ${folder}`)
         }
+        const normCandidate = normalizePathForComparison(candidatePath)
 
         if (
           fromRef &&
           fromRef.scope === target.scope &&
           fromRef.agentId === target.agentId &&
-          fromRef.folder === folder
+          normalizeFolderKey(fromRef.folder) === normalizeFolderKey(folder)
         ) {
           plans.push({
             skillId: skill.skillId,
@@ -473,7 +537,7 @@ export class SkillsEngine {
             action: 'skip',
             reason: 'Source and target are identical',
             targetPath: candidatePath,
-            existingOrigin: existingByKey.get(`${target.scope}:${target.agentId}:${folder}`)?.origin ?? null,
+            existingOrigin: existingByKey.get(skillMapKey(target.scope, target.agentId, folder))?.origin ?? null,
             drift: false,
             backupWillBeCreated: false
           })
@@ -494,46 +558,24 @@ export class SkillsEngine {
             action: 'blocked',
             reason: 'Target directory overlaps local source directory',
             targetPath: candidatePath,
-            existingOrigin: existingByKey.get(`${target.scope}:${target.agentId}:${folder}`)?.origin ?? null,
+            existingOrigin: existingByKey.get(skillMapKey(target.scope, target.agentId, folder))?.origin ?? null,
             drift: false,
             backupWillBeCreated: false
           })
           continue
         }
 
-        const existingSkill = existingByKey.get(`${target.scope}:${target.agentId}:${folder}`)
+        const existingSkill = existingByKey.get(skillMapKey(target.scope, target.agentId, folder))
         const existsOnDisk = await pathExists(candidatePath)
+        const collidesInBatch = plannedPaths.has(normCandidate)
 
-        if (!existsOnDisk) {
-          plans.push({
-            skillId: skill.skillId,
-            scope: target.scope,
-            agentId: target.agentId,
-            folder,
-            resolvedFolder: folder,
-            action: 'install',
-            reason: 'New installation',
-            targetPath: candidatePath,
-            existingOrigin: null,
-            drift: false,
-            backupWillBeCreated: false
-          })
-          continue
-        }
-
-        const existingOrigin: SkillOrigin = existingSkill?.origin ?? 'external'
-        const drift = existingOrigin === 'modified' || existingOrigin === 'external'
-
-        if (existingSkill?.readOnly || existingOrigin === 'system') {
+        // Check read-only / system skill protection BEFORE existsOnDisk,
+        // because Codex .system and Cursor skills-cursor live in secondary roots.
+        if (existingSkill && (existingSkill.readOnly || existingSkill.origin === 'system')) {
+          const existingOrigin = existingSkill.origin
+          const drift = existingOrigin === 'external'
           if (conflictPolicy === 'rename') {
-            let renamed = ''
-            for (let n = 2; n <= 999; n++) {
-              const tryName = `${folder}-${n}`
-              if (!(await pathExists(path.join(rootPath, tryName)))) {
-                renamed = tryName
-                break
-              }
-            }
+            const renamed = await findAvailableRename(rootPath, folder)
             if (!renamed) {
               plans.push({
                 skillId: skill.skillId,
@@ -549,6 +591,8 @@ export class SkillsEngine {
                 backupWillBeCreated: false
               })
             } else {
+              const renamedPath = path.join(rootPath, renamed)
+              plannedPaths.add(normalizePathForComparison(renamedPath))
               plans.push({
                 skillId: skill.skillId,
                 scope: target.scope,
@@ -557,7 +601,7 @@ export class SkillsEngine {
                 resolvedFolder: renamed,
                 action: 'rename',
                 reason: `Existing system skill preserved; installing as ${renamed}`,
-                targetPath: path.join(rootPath, renamed),
+                targetPath: renamedPath,
                 existingOrigin,
                 drift,
                 backupWillBeCreated: false
@@ -581,6 +625,93 @@ export class SkillsEngine {
           continue
         }
 
+        if (!existsOnDisk && !collidesInBatch) {
+          plannedPaths.add(normCandidate)
+          plans.push({
+            skillId: skill.skillId,
+            scope: target.scope,
+            agentId: target.agentId,
+            folder,
+            resolvedFolder: folder,
+            action: 'install',
+            reason: 'New installation',
+            targetPath: candidatePath,
+            existingOrigin: null,
+            drift: false,
+            backupWillBeCreated: false
+          })
+          continue
+        }
+
+        if (collidesInBatch && !existsOnDisk) {
+          if (conflictPolicy === 'rename') {
+            const renamed = await findAvailableRename(rootPath, folder)
+            if (!renamed) {
+              plans.push({
+                skillId: skill.skillId,
+                scope: target.scope,
+                agentId: target.agentId,
+                folder,
+                resolvedFolder: folder,
+                action: 'blocked',
+                reason: 'Duplicate target folder in batch and no rename suffix available',
+                targetPath: candidatePath,
+                existingOrigin: null,
+                drift: false,
+                backupWillBeCreated: false
+              })
+            } else {
+              const renamedPath = path.join(rootPath, renamed)
+              plannedPaths.add(normalizePathForComparison(renamedPath))
+              plans.push({
+                skillId: skill.skillId,
+                scope: target.scope,
+                agentId: target.agentId,
+                folder,
+                resolvedFolder: renamed,
+                action: 'rename',
+                reason: `Duplicate target in batch; installing as ${renamed}`,
+                targetPath: renamedPath,
+                existingOrigin: null,
+                drift: false,
+                backupWillBeCreated: false
+              })
+            }
+          } else if (conflictPolicy === 'skip') {
+            plans.push({
+              skillId: skill.skillId,
+              scope: target.scope,
+              agentId: target.agentId,
+              folder,
+              resolvedFolder: folder,
+              action: 'skip',
+              reason: 'Duplicate target in batch (policy: skip)',
+              targetPath: candidatePath,
+              existingOrigin: null,
+              drift: false,
+              backupWillBeCreated: false
+            })
+          } else {
+            plans.push({
+              skillId: skill.skillId,
+              scope: target.scope,
+              agentId: target.agentId,
+              folder,
+              resolvedFolder: folder,
+              action: 'blocked',
+              reason: 'Duplicate target folder in the same install batch',
+              targetPath: candidatePath,
+              existingOrigin: null,
+              drift: false,
+              backupWillBeCreated: false
+            })
+          }
+          continue
+        }
+
+        const existingOrigin: SkillOrigin = existingSkill?.origin ?? 'external'
+        const drift = existingOrigin === 'modified' || existingOrigin === 'external'
+
         if (conflictPolicy === 'skip') {
           plans.push({
             skillId: skill.skillId,
@@ -596,14 +727,7 @@ export class SkillsEngine {
             backupWillBeCreated: false
           })
         } else if (conflictPolicy === 'rename') {
-          let renamed = ''
-          for (let n = 2; n <= 999; n++) {
-            const tryName = `${folder}-${n}`
-            if (!(await pathExists(path.join(rootPath, tryName)))) {
-              renamed = tryName
-              break
-            }
-          }
+          const renamed = await findAvailableRename(rootPath, folder)
           if (!renamed) {
             plans.push({
               skillId: skill.skillId,
@@ -619,6 +743,8 @@ export class SkillsEngine {
               backupWillBeCreated: false
             })
           } else {
+            const renamedPath = path.join(rootPath, renamed)
+            plannedPaths.add(normalizePathForComparison(renamedPath))
             plans.push({
               skillId: skill.skillId,
               scope: target.scope,
@@ -627,13 +753,14 @@ export class SkillsEngine {
               resolvedFolder: renamed,
               action: 'rename',
               reason: `Existing folder kept; installing as ${renamed}`,
-              targetPath: path.join(rootPath, renamed),
+              targetPath: renamedPath,
               existingOrigin,
               drift,
               backupWillBeCreated: false
             })
           }
         } else {
+          plannedPaths.add(normCandidate)
           plans.push({
             skillId: skill.skillId,
             scope: target.scope,
@@ -670,6 +797,10 @@ export class SkillsEngine {
     targets: InstallTarget[]
     conflictPolicy: ConflictPolicy
   }): Promise<{ previewId: string; plans: InstallPlanItem[] }> {
+    if (!input || typeof input !== 'object') {
+      throw pluginError('invalid_params', 'Install plan input is required')
+    }
+    const conflictPolicy = assertValidConflictPolicy(input.conflictPolicy)
     const session = this.getActivePreview(input.previewId)
     if (!Array.isArray(input.selectedSkills) || input.selectedSkills.length === 0) {
       throw pluginError('invalid_params', 'Select at least one skill to plan installation')
@@ -694,7 +825,7 @@ export class SkillsEngine {
     const plans = await this.buildInstallPlan({
       skillItems,
       targets: input.targets,
-      conflictPolicy: input.conflictPolicy,
+      conflictPolicy,
       state
     })
 
@@ -708,6 +839,10 @@ export class SkillsEngine {
     conflictPolicy: ConflictPolicy
   }): Promise<{ results: InstallResultItem[]; state: SkillsState }> {
     return this.serialize(async () => {
+      if (!input || typeof input !== 'object') {
+        throw pluginError('invalid_params', 'Install input is required')
+      }
+      const conflictPolicy = assertValidConflictPolicy(input.conflictPolicy)
       const session = this.getActivePreview(input.previewId)
       if (!Array.isArray(input.selectedSkills) || input.selectedSkills.length === 0) {
         throw pluginError('invalid_params', 'Select at least one skill to install')
@@ -732,7 +867,7 @@ export class SkillsEngine {
       const plans = await this.buildInstallPlan({
         skillItems,
         targets: input.targets,
-        conflictPolicy: input.conflictPolicy,
+        conflictPolicy,
         state: initialState
       })
 
@@ -769,52 +904,67 @@ export class SkillsEngine {
         }
 
         let backupId: string | null = null
-        if (plan.action === 'overwrite' && (await pathExists(plan.targetPath))) {
+        try {
+          if (plan.action === 'overwrite' && (await pathExists(plan.targetPath))) {
+            const existingEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
+            const backup = await createBackupSnapshot(this.deps.storage, {
+              reason: 'overwrite',
+              scope: plan.scope,
+              agentId: plan.agentId,
+              folder: plan.resolvedFolder,
+              targetPath: plan.targetPath,
+              source: existingEntry?.source ?? null,
+              sourceKind: existingEntry?.sourceKind ?? null,
+              skillId: existingEntry?.skillId ?? null,
+              maxBackups: initialState.settings.maxBackups
+            })
+            backupId = backup.id
+          }
+
+          const hashInfo = await copySkillDirectory(staged.stagedPath, plan.targetPath)
+          const now = new Date().toISOString()
           const existingEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
-          const backup = await createBackupSnapshot(this.deps.storage, {
-            reason: 'overwrite',
+
+          ledger.set({
             scope: plan.scope,
             agentId: plan.agentId,
             folder: plan.resolvedFolder,
-            targetPath: plan.targetPath,
-            source: existingEntry?.source ?? null,
-            maxBackups: initialState.settings.maxBackups
+            source: session.resolvedSource,
+            sourceKind: session.sourceKind,
+            skillId: staged.skillId,
+            contentHash: hashInfo.hash,
+            installedAt: existingEntry?.installedAt ?? now,
+            updatedAt: now
           })
-          backupId = backup.id
+          mutated = true
+
+          results.push({
+            skillId: plan.skillId,
+            scope: plan.scope,
+            agentId: plan.agentId,
+            folder: plan.resolvedFolder,
+            status:
+              plan.action === 'overwrite'
+                ? 'overwritten'
+                : plan.action === 'rename'
+                  ? 'renamed'
+                  : 'installed',
+            targetPath: plan.targetPath,
+            backupId,
+            message: plan.reason
+          })
+        } catch (err) {
+          results.push({
+            skillId: plan.skillId,
+            scope: plan.scope,
+            agentId: plan.agentId,
+            folder: plan.resolvedFolder,
+            status: 'failed',
+            targetPath: plan.targetPath,
+            backupId,
+            message: err instanceof Error ? err.message : String(err)
+          })
         }
-
-        const hashInfo = await copySkillDirectory(staged.stagedPath, plan.targetPath)
-        const now = new Date().toISOString()
-        const existingEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
-
-        ledger.set({
-          scope: plan.scope,
-          agentId: plan.agentId,
-          folder: plan.resolvedFolder,
-          source: session.resolvedSource,
-          sourceKind: session.sourceKind,
-          skillId: staged.skillId,
-          contentHash: hashInfo.hash,
-          installedAt: existingEntry?.installedAt ?? now,
-          updatedAt: now
-        })
-        mutated = true
-
-        results.push({
-          skillId: plan.skillId,
-          scope: plan.scope,
-          agentId: plan.agentId,
-          folder: plan.resolvedFolder,
-          status:
-            plan.action === 'overwrite'
-              ? 'overwritten'
-              : plan.action === 'rename'
-                ? 'renamed'
-                : 'installed',
-          targetPath: plan.targetPath,
-          backupId,
-          message: plan.reason
-        })
       }
 
       if (mutated) {
@@ -836,9 +986,11 @@ export class SkillsEngine {
       if (!input?.from || (input.from.scope !== 'global' && input.from.scope !== 'project')) {
         throw pluginError('invalid_params', 'Invalid source skill reference')
       }
+      assertValidAgentId(input.from.agentId)
       if (input.from.folder !== '.system') {
         validateFolderName(input.from.folder)
       }
+      const conflictPolicy = assertValidConflictPolicy(input.conflictPolicy)
       if (!Array.isArray(input.targets) || input.targets.length === 0) {
         throw pluginError('invalid_params', 'Select at least one sync target')
       }
@@ -857,9 +1009,14 @@ export class SkillsEngine {
         )
       }
 
+      const sanitizedSystemName =
+        (sourceSkill.name || '')
+          .trim()
+          .replace(/[^A-Za-z0-9._-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'system-skill'
       const defaultSyncFolder =
         input.from.folder === '.system'
-          ? validateFolderName(sourceSkill.name || 'system-skill')
+          ? validateFolderName(sanitizedSystemName)
           : input.from.folder
 
       const plans = await this.buildInstallPlan({
@@ -871,7 +1028,7 @@ export class SkillsEngine {
           }
         ],
         targets: input.targets,
-        conflictPolicy: input.conflictPolicy,
+        conflictPolicy,
         state: initialState,
         fromRef: input.from
       })
@@ -909,54 +1066,69 @@ export class SkillsEngine {
         }
 
         let backupId: string | null = null
-        if (plan.action === 'overwrite' && (await pathExists(plan.targetPath))) {
-          const existingEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
-          const backup = await createBackupSnapshot(this.deps.storage, {
-            reason: 'sync',
+        try {
+          if (plan.action === 'overwrite' && (await pathExists(plan.targetPath))) {
+            const existingEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
+            const backup = await createBackupSnapshot(this.deps.storage, {
+              reason: 'sync',
+              scope: plan.scope,
+              agentId: plan.agentId,
+              folder: plan.resolvedFolder,
+              targetPath: plan.targetPath,
+              source: existingEntry?.source ?? null,
+              sourceKind: existingEntry?.sourceKind ?? null,
+              skillId: existingEntry?.skillId ?? null,
+              maxBackups: initialState.settings.maxBackups
+            })
+            backupId = backup.id
+          }
+
+          const hashInfo = await copySkillDirectory(sourceSkill.skillPath, plan.targetPath)
+          const now = new Date().toISOString()
+          const existingTargetEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
+
+          ledger.set({
             scope: plan.scope,
             agentId: plan.agentId,
             folder: plan.resolvedFolder,
-            targetPath: plan.targetPath,
-            source: existingEntry?.source ?? null,
-            maxBackups: initialState.settings.maxBackups
+            source:
+              sourceEntry?.source ??
+              `sync:${input.from.scope}:${input.from.agentId}/${input.from.folder}`,
+            sourceKind: sourceEntry?.sourceKind ?? 'local',
+            skillId: sourceEntry?.skillId ?? defaultSyncFolder,
+            contentHash: hashInfo.hash,
+            installedAt: existingTargetEntry?.installedAt ?? now,
+            updatedAt: now
           })
-          backupId = backup.id
+          mutated = true
+
+          results.push({
+            skillId: plan.skillId,
+            scope: plan.scope,
+            agentId: plan.agentId,
+            folder: plan.resolvedFolder,
+            status:
+              plan.action === 'overwrite'
+                ? 'overwritten'
+                : plan.action === 'rename'
+                  ? 'renamed'
+                  : 'installed',
+            targetPath: plan.targetPath,
+            backupId,
+            message: plan.reason
+          })
+        } catch (err) {
+          results.push({
+            skillId: plan.skillId,
+            scope: plan.scope,
+            agentId: plan.agentId,
+            folder: plan.resolvedFolder,
+            status: 'failed',
+            targetPath: plan.targetPath,
+            backupId,
+            message: err instanceof Error ? err.message : String(err)
+          })
         }
-
-        const hashInfo = await copySkillDirectory(sourceSkill.skillPath, plan.targetPath)
-        const now = new Date().toISOString()
-        const existingTargetEntry = ledger.get(plan.scope, plan.agentId, plan.resolvedFolder)
-
-        ledger.set({
-          scope: plan.scope,
-          agentId: plan.agentId,
-          folder: plan.resolvedFolder,
-          source:
-            sourceEntry?.source ??
-            `sync:${input.from.scope}:${input.from.agentId}/${input.from.folder}`,
-          sourceKind: sourceEntry?.sourceKind ?? 'local',
-          skillId: sourceEntry?.skillId ?? defaultSyncFolder,
-          contentHash: hashInfo.hash,
-          installedAt: existingTargetEntry?.installedAt ?? now,
-          updatedAt: now
-        })
-        mutated = true
-
-        results.push({
-          skillId: plan.skillId,
-          scope: plan.scope,
-          agentId: plan.agentId,
-          folder: plan.resolvedFolder,
-          status:
-            plan.action === 'overwrite'
-              ? 'overwritten'
-              : plan.action === 'rename'
-                ? 'renamed'
-                : 'installed',
-          targetPath: plan.targetPath,
-          backupId,
-          message: plan.reason
-        })
       }
 
       if (mutated) {
@@ -979,6 +1151,7 @@ export class SkillsEngine {
       if (!input || (input.scope !== 'global' && input.scope !== 'project')) {
         throw pluginError('invalid_params', 'Invalid skill scope')
       }
+      assertValidAgentId(input.agentId)
       if (input.folder !== '.system') {
         validateFolderName(input.folder)
       }
@@ -997,8 +1170,16 @@ export class SkillsEngine {
       if (skill.readOnly || skill.origin === 'system') {
         throw pluginError('not_permitted', 'Cannot uninstall read-only or system skill')
       }
-      if (!isWithinRoot(skill.rootPath, skill.skillPath, { allowEqual: false })) {
-        throw pluginError('invalid_params', 'Refusing to delete path outside agent skill root')
+      const writableRoot = this.getTargetRoot(initialState.agents, initialState.workspace, {
+        scope: skill.scope,
+        agentId: skill.agentId
+      }).rootPath
+      if (
+        !writableRoot ||
+        !isWithinRoot(writableRoot, skill.skillPath, { allowEqual: false }) ||
+        !isWithinRoot(skill.rootPath, skill.skillPath, { allowEqual: false })
+      ) {
+        throw pluginError('not_permitted', 'Refusing to delete path outside writable agent skill root')
       }
       if (skill.origin === 'modified' && !input.force) {
         throw pluginError(
@@ -1014,6 +1195,8 @@ export class SkillsEngine {
         folder: skill.folder,
         targetPath: skill.skillPath,
         source: skill.source,
+        sourceKind: skill.sourceKind,
+        skillId: skill.sourceSkillId,
         maxBackups: initialState.settings.maxBackups
       })
 
@@ -1044,6 +1227,7 @@ export class SkillsEngine {
       if (!input || (input.scope !== 'global' && input.scope !== 'project')) {
         throw pluginError('invalid_params', 'Invalid skill scope')
       }
+      assertValidAgentId(input.agentId)
       if (input.folder !== '.system') {
         validateFolderName(input.folder)
       }
@@ -1062,6 +1246,17 @@ export class SkillsEngine {
       if (skill.readOnly || skill.origin === 'system') {
         throw pluginError('not_permitted', 'Cannot update read-only or system skill')
       }
+      const writableRoot = this.getTargetRoot(initialState.agents, initialState.workspace, {
+        scope: skill.scope,
+        agentId: skill.agentId
+      }).rootPath
+      if (
+        !writableRoot ||
+        !isWithinRoot(writableRoot, skill.skillPath, { allowEqual: false }) ||
+        !isWithinRoot(skill.rootPath, skill.skillPath, { allowEqual: false })
+      ) {
+        throw pluginError('not_permitted', 'Refusing to update path outside writable agent skill root')
+      }
 
       const entry = ledger.get(skill.scope, skill.agentId, skill.folder)
       if (!entry || !entry.source) {
@@ -1077,12 +1272,40 @@ export class SkillsEngine {
         )
       }
 
+      if (entry.source.startsWith('backup:')) {
+        throw pluginError(
+          'invalid_params',
+          'This restored skill has no upstream source to update from'
+        )
+      }
+
+      let resolvedSourceInput = entry.source
+      let resolvedSkillId = entry.skillId
+      if (entry.source.startsWith('sync:')) {
+        const syncMatch = /^sync:(global|project):([^/]+)\/(.+)$/.exec(entry.source)
+        if (!syncMatch) {
+          throw pluginError('invalid_params', 'Invalid sync source metadata')
+        }
+        const [, syncScope, syncAgentId, syncFolder] = syncMatch
+        const originSkill = initialState.skills.find(
+          (s) => s.scope === syncScope && s.agentId === syncAgentId && s.folder === syncFolder
+        )
+        if (!originSkill) {
+          throw pluginError(
+            'unavailable',
+            `Original synced skill not found: ${syncScope}/${syncAgentId}/${syncFolder}`
+          )
+        }
+        resolvedSourceInput = originSkill.skillPath
+        resolvedSkillId = path.basename(originSkill.skillPath)
+      }
+
       const workspacePath =
         initialState.workspace.status === 'ready' ? initialState.workspace.path : null
 
       const bundle = await resolveSource({
-        input: entry.source,
-        skillId: entry.skillId,
+        input: resolvedSourceInput,
+        skillId: resolvedSkillId,
         workspacePath,
         homeDir: this.homeDir,
         stageParentDir: this.stageParentDir,
@@ -1092,9 +1315,9 @@ export class SkillsEngine {
       })
 
       try {
-        const upstream = bundle.skills.find((s) => s.skillId === entry.skillId) ?? bundle.skills[0]
+        const upstream = bundle.skills.find((s) => s.skillId === resolvedSkillId) ?? bundle.skills[0]
         if (!upstream) {
-          throw pluginError('unavailable', `Upstream skill "${entry.skillId}" not found`)
+          throw pluginError('unavailable', `Upstream skill "${resolvedSkillId}" not found`)
         }
 
         const previousHash = skill.contentHash
@@ -1118,6 +1341,8 @@ export class SkillsEngine {
           folder: skill.folder,
           targetPath: skill.skillPath,
           source: entry.source,
+          sourceKind: entry.sourceKind,
+          skillId: entry.skillId,
           maxBackups: initialState.settings.maxBackups
         })
 
@@ -1156,7 +1381,11 @@ export class SkillsEngine {
     state: SkillsState
   }> {
     return this.serialize(async () => {
+      if (!input || typeof input !== 'object') {
+        throw pluginError('invalid_params', 'Restore input is required')
+      }
       const snapshot = await getBackupSnapshot(this.deps.storage, input.backupId)
+      assertValidAgentId(snapshot.agentId)
       const folder = validateFolderName(snapshot.folder)
 
       const { state: initialState, ledger } = await this.computeState()
@@ -1174,15 +1403,16 @@ export class SkillsEngine {
         throw pluginError('invalid_params', 'Backup target escapes agent root')
       }
 
-      const existingSkill = initialState.skills.find(
+      const matchingSkills = initialState.skills.filter(
         (s) =>
           s.scope === snapshot.scope &&
           s.agentId === snapshot.agentId &&
-          s.folder === folder
+          normalizeFolderKey(s.folder) === normalizeFolderKey(folder)
       )
-      if (existingSkill?.readOnly || existingSkill?.origin === 'system') {
+      if (matchingSkills.some((s) => s.readOnly || s.origin === 'system')) {
         throw pluginError('not_permitted', 'Cannot overwrite read-only or system skill')
       }
+      const existingSkill = matchingSkills[0]
 
       let preRestoreBackupId: string | null = null
       if (await pathExists(destDir)) {
@@ -1202,6 +1432,8 @@ export class SkillsEngine {
           folder,
           targetPath: destDir,
           source: existingSkill?.source ?? null,
+          sourceKind: existingSkill?.sourceKind ?? null,
+          skillId: existingSkill?.sourceSkillId ?? null,
           maxBackups: initialState.settings.maxBackups
         })
         preRestoreBackupId = preBackup.id
@@ -1221,8 +1453,8 @@ export class SkillsEngine {
           agentId: snapshot.agentId,
           folder,
           source: snapshot.source ?? prevEntry?.source ?? `backup:${snapshot.id}`,
-          sourceKind: prevEntry?.sourceKind ?? 'local',
-          skillId: prevEntry?.skillId ?? folder,
+          sourceKind: snapshot.sourceKind ?? prevEntry?.sourceKind ?? 'local',
+          skillId: snapshot.skillId ?? prevEntry?.skillId ?? folder,
           contentHash: hashInfo.hash,
           installedAt: prevEntry?.installedAt ?? now,
           updatedAt: now
@@ -1244,7 +1476,12 @@ export class SkillsEngine {
   async deleteBackup(input: {
     backupId: string
   }): Promise<{ deleted: boolean; backups: BackupSummary[] }> {
-    return this.serialize(() => deleteBackupSnapshot(this.deps.storage, input.backupId))
+    return this.serialize(() => {
+      if (!input || typeof input !== 'object') {
+        throw pluginError('invalid_params', 'Backup id is required')
+      }
+      return deleteBackupSnapshot(this.deps.storage, input.backupId)
+    })
   }
 
   notifyWorkspaceChanged(): void {

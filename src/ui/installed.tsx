@@ -178,9 +178,16 @@ export function InstalledTab() {
                           {rootPath}
                         </Text>
                       </Row>
-                      {scopeSkills.map((skill) => (
-                        <SkillCard key={`skill-${skillKey(skill)}`} skill={skill} state={state} />
-                      ))}
+                      {(() => {
+                        const seenKeys = new Map<string, number>()
+                        return scopeSkills.map((skill) => {
+                          const baseKey = `skill-${skillKey(skill)}`
+                          const count = seenKeys.get(baseKey) ?? 0
+                          seenKeys.set(baseKey, count + 1)
+                          const cardKey = count === 0 ? baseKey : `${baseKey}#${count}`
+                          return <SkillCard key={cardKey} skill={skill} state={state} />
+                        })
+                      })()}
                     </Stack>
                   )
                 })}

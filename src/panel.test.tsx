@@ -7,6 +7,8 @@ import {
   type TestPanel
 } from 'orca/testing'
 import * as panel from './panel.tsx'
+import type { SearchSkillResult } from './protocol.ts'
+import { runSearch } from './ui/actions.ts'
 import {
   createMockRequests,
   createWorld,
@@ -419,6 +421,114 @@ test('refreshes when the worker reports skills.changed', async () => {
   await view.press({ role: 'button', text: 'Refresh' })
   assert.equal(view.find({ text: '0 skills' })?.text, '0 skills')
   assert.equal(requestInputs(host, 'skills.refresh').length, 2)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('ignores stale out-of-order search responses when searching rapidly', async () => {
+  const world = createWorld()
+  const baseRequests = createMockRequests(world)
+  type SearchResponse = { query: string; skills: SearchSkillResult[] }
+  let resolveSlow!: (value: SearchResponse) => void
+  const slowPromise = new Promise<SearchResponse>((resolve) => {
+    resolveSlow = resolve
+  })
+  const host = mockHost({
+    requests: {
+      ...baseRequests,
+      'skills.search': async (input: { query: string; limit?: number }): Promise<SearchResponse> => {
+        const query = input?.query ?? ''
+        if (query === 'slow') {
+          return slowPromise
+        }
+        return {
+          query,
+          skills: [
+            {
+              id: 'fast/repo/fast-skill',
+              source: 'fast/repo',
+              skillId: 'fast-skill',
+              name: 'Fast Skill',
+              installs: 500,
+              installed: false,
+              installedScopes: [],
+              installedAgents: []
+            }
+          ]
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'discover')
+
+  const slowRun = runSearch('slow')
+  const fastRun = runSearch('fast')
+  await fastRun
+
+  resolveSlow({
+    query: 'slow',
+    skills: [
+      {
+        id: 'slow/repo/stale-skill',
+        source: 'slow/repo',
+        skillId: 'stale-skill',
+        name: 'Stale Skill',
+        installs: 10,
+        installed: false,
+        installedScopes: [],
+        installedAgents: []
+      }
+    ]
+  })
+  await slowRun
+  await view.settled()
+
+  assert.ok(view.find({ text: 'Fast Skill' }))
+  assert.equal(view.find({ text: 'Stale Skill' }), null)
+  assertClean(view)
+  await view.unmount()
+})
+
+test('resets panel busy state after update, clears stale plan on target change, and closes stale drawer', async () => {
+  const world = createWorld()
+  const { view } = await open({ world })
+
+  // Update modified skill with force
+  const modifiedUpdate = buttonInCard(view, 'Update', 'global:codex:code-review')
+  assert.ok(modifiedUpdate)
+  await view.press(modifiedUpdate!)
+  await view.toggle({ label: 'Force Update' })
+  await view.press({ role: 'button', text: 'Confirm Update' })
+
+  // Re-open Sync on that same skill — Sync now button must NOT be stuck disabled (busy: true)
+  const syncBtn = buttonInCard(view, 'Sync', 'global:codex:code-review')
+  assert.ok(syncBtn)
+  await view.press(syncBtn!)
+  const syncNow = view.find({ role: 'button', text: 'Sync now' })
+  assert.ok(syncNow)
+  assert.equal(syncNow!.disabled, false)
+
+  // If the skill disappears via external skills.changed, its open drawer closes cleanly
+  world.state = {
+    ...world.state,
+    skills: world.state.skills.filter((s) => s.folder !== 'code-review')
+  }
+  await view.post('skills.changed', { reason: 'uninstall' })
+  assert.equal(view.find({ text: 'Sync this skill' }), null)
+
+  // Verify changing install target clears stale plan preview
+  await view.select({ type: 'Tabs' }, 'discover')
+  await view.type({ label: 'Search skills.sh' }, 'design')
+  await view.press({ role: 'button', text: 'Search' })
+  await view.press(view.findAll({ role: 'button', text: 'Configure / Install' })[0])
+  await view.press({ role: 'button', text: 'Preview Plan' })
+  assert.ok(view.find({ text: 'Planned actions' }))
+
+  await view.toggle({ label: 'Claude (claude)' })
+  assert.equal(view.find({ text: 'Planned actions' }), null)
 
   assertClean(view)
   await view.unmount()

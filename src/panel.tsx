@@ -17,11 +17,10 @@ import {
 import { AgentsTab } from './ui/agents.tsx'
 import { DiscoverTab } from './ui/discover.tsx'
 import { InstalledTab } from './ui/installed.tsx'
-import { loadBackups, refreshState, runSearch } from './ui/actions.ts'
+import { loadBackups, loadInitialState, refreshState, runSearch } from './ui/actions.ts'
 import { tr } from './ui/i18n.ts'
 import {
   discoverQueryAtom,
-  errText,
   flashAtom,
   langOverrideAtom,
   loadErrorAtom,
@@ -51,18 +50,10 @@ function startTabData(tab: string): void {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('skills.changed', () => {
-      void refreshState()
+      void refreshState(ctx.signal)
     })
   )
-  void plugin
-    .request('skills.getState')
-    .then((next) => {
-      set(stateAtom, next)
-      set(loadErrorAtom, null)
-    })
-    .catch((error) => {
-      set(loadErrorAtom, errText(error))
-    })
+  void loadInitialState(ctx.signal)
   startTabData(normalizeTab(read(tabAtom)))
 }
 

@@ -5,8 +5,13 @@ import { pluginError } from './errors.ts'
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i
+const WINDOWS_ILLEGAL_CHARS_RE = /[<>:"|?*]/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 const RETRYABLE_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+
+export function isPrototypeKey(value: string): boolean {
+  return PROTOTYPE_KEYS.has(value)
+}
 
 export type SkillFileEntry = {
   relPosixPath: string
@@ -36,6 +41,9 @@ export function validateFolderName(name: string): string {
   }
   if (name.includes('/') || name.includes('\\') || name.includes(':')) {
     throw pluginError('invalid_params', `Skill folder name must not contain path separators: ${name}`)
+  }
+  if (WINDOWS_ILLEGAL_CHARS_RE.test(name)) {
+    throw pluginError('invalid_params', `Skill folder name contains illegal characters: ${name}`)
   }
   if (CONTROL_CHAR_RE.test(name)) {
     throw pluginError('invalid_params', 'Skill folder name contains invalid control characters')
@@ -69,7 +77,11 @@ export function validateRelativeFilePath(relPath: string): string {
       seg === '.' ||
       seg === '..' ||
       seg === '.git' ||
-      PROTOTYPE_KEYS.has(seg)
+      PROTOTYPE_KEYS.has(seg) ||
+      WINDOWS_ILLEGAL_CHARS_RE.test(seg) ||
+      WINDOWS_RESERVED_RE.test(seg) ||
+      seg.endsWith('.') ||
+      seg.endsWith(' ')
     ) {
       throw pluginError('invalid_params', `Unsafe segment in relative file path: ${relPath}`)
     }
@@ -77,7 +89,7 @@ export function validateRelativeFilePath(relPath: string): string {
   return relPath
 }
 
-function normalizeForComparison(targetPath: string): string {
+export function normalizePathForComparison(targetPath: string): string {
   const resolved = path.resolve(targetPath)
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
 }
@@ -87,13 +99,19 @@ export function isWithinRoot(
   candidatePath: string,
   options?: { allowEqual?: boolean }
 ): boolean {
-  const root = normalizeForComparison(rootPath)
-  const candidate = normalizeForComparison(candidatePath)
+  const root = normalizePathForComparison(rootPath)
+  const candidate = normalizePathForComparison(candidatePath)
   if (root === candidate) {
     return options?.allowEqual ?? false
   }
   const rel = path.relative(root, candidate)
-  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel)
+  return (
+    rel.length > 0 &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !rel.startsWith('../') &&
+    !path.isAbsolute(rel)
+  )
 }
 
 export async function withWinRetry<T>(fn: () => Promise<T>, maxAttempts = 5): Promise<T> {
@@ -151,7 +169,7 @@ export async function walkSkillEntries(
     throw pluginError('invalid_params', `Skill path is not a directory: ${skillDir}`)
   }
 
-  const visitedDirs = new Set<string>([normalizeForComparison(rootReal)])
+  const visitedDirs = new Set<string>([normalizePathForComparison(rootReal)])
   const entries: SkillFileEntry[] = []
   let totalBytes = 0
 
@@ -189,7 +207,7 @@ export async function walkSkillEntries(
 
       if (targetStat.isDirectory()) {
         const realDir = await fs.realpath(targetPath)
-        const dirKey = normalizeForComparison(realDir)
+        const dirKey = normalizePathForComparison(realDir)
         if (visitedDirs.has(dirKey)) {
           throw pluginError('invalid_params', `Symlink loop detected in skill directory: ${relPosixPath}`)
         }

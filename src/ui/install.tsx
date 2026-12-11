@@ -160,7 +160,7 @@ export function InstallFlow(props: { draftKey: string }) {
               <Button
                 size="sm"
                 icon="download"
-                disabled={draft.installing || draft.agents.length === 0}
+                disabled={draft.installing || draft.planning || draft.agents.length === 0}
                 onPress={() => void runInstall(props.draftKey, lang)}
               >
                 {draft.installing ? tr(lang, 'installing') : tr(lang, 'install')}

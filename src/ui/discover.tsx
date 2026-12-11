@@ -9,7 +9,6 @@ import {
   Row,
   Spinner,
   Stack,
-  set,
   Text
 } from 'orca'
 import type { SearchSkillResult, SkillScope } from '../protocol.ts'
