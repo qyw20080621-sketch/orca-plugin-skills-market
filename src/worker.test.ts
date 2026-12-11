@@ -134,6 +134,17 @@ test('worker handles full RPC contract and workspace.changed without capability 
         }),
       (err: unknown) => (err as { code?: string }).code === 'invalid_params'
     )
+    await assert.rejects(
+      () =>
+        worker.request('skills.sync', {
+          from: { scope: 'global', agentId: 'universal', folder: 'hello-skill' },
+          targets: [{ scope: 'global', agentId: 'codex' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true,
+          forceRemoveSource: 1 as unknown as boolean
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
 
     // Sync with removeSource: true moves skill to global:codex and creates 'move' backup
     const moved = await worker.request('skills.sync', {
@@ -142,6 +153,7 @@ test('worker handles full RPC contract and workspace.changed without capability 
       conflictPolicy: 'overwrite',
       removeSource: true
     })
+    assert.deepEqual(JSON.parse(JSON.stringify(moved)), moved)
     assert.equal(moved.results[0]?.status, 'installed')
     assert.equal(moved.sourceRemoved, true)
     assert.ok(moved.sourceBackupId)

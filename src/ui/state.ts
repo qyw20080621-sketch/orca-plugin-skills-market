@@ -21,6 +21,8 @@ export type SkillPanelMode = 'view' | 'sync' | 'update' | 'uninstall'
 
 export type SkillPanelState = {
   mode: SkillPanelMode
+  /** Exact skill path that owns this panel, disambiguating primary vs secondary roots. */
+  skillPath: string
   loading: boolean
   busy: boolean
   error: string | null

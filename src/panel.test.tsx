@@ -751,3 +751,208 @@ test('summarises cross-agent deployment per folder and flags drifted copies', as
   assertClean(view)
   await view.unmount()
 })
+
+test('project:codex All Global Agents includes global:codex, and switching scopes drops source and resets move state', async () => {
+  const base = defaultState()
+  const projectCodex = {
+    ...base.skills.find((s) => s.folder === 'code-review')!,
+    scope: 'project' as const,
+    agentId: 'codex',
+    agentLabel: 'Codex',
+    folder: 'proj-codex-skill',
+    name: 'Proj Codex Skill',
+    origin: 'modified' as const,
+    rootPath: 'C:/Users/Admin/orca/workspaces/orca-plugin-skills-market/skills-market-v1/.codex/skills',
+    skillPath:
+      'C:/Users/Admin/orca/workspaces/orca-plugin-skills-market/skills-market-v1/.codex/skills/proj-codex-skill'
+  }
+  const world = createWorld({
+    state: {
+      ...base,
+      settings: { ...base.settings, defaultAgents: ['universal'] },
+      skills: [...base.skills, projectCodex]
+    }
+  })
+  const { view } = await open({ world })
+
+  // 1. Default sync agents never pre-select the disabled (Source) checkbox when defaultAgents only contains the source.
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:universal:pdf-toolkit')!)
+  assert.equal(agentBox(view, 'universal')!.disabled, true)
+  assert.equal(agentBox(view, 'universal')!.props.checked, false)
+
+  // 2. For project:codex, clicking All Global Agents MUST include global:codex.
+  const cardKey = 'project:codex:proj-codex-skill'
+  await view.press(buttonInCard(view, 'Convert / Sync', cardKey)!)
+  await view.press(buttonInCard(view, 'All Global Agents', cardKey)!)
+  assert.equal(agentBox(view, 'codex')!.disabled, false)
+  assert.equal(agentBox(view, 'codex')!.props.checked, true)
+  assert.equal(agentBox(view, 'universal')!.props.checked, true)
+  assert.equal(agentBox(view, 'claude')!.props.checked, true)
+  assert.equal(agentBox(view, 'cursor')!.props.checked, true)
+
+  // Enable Move + Force Move on global scope, then switch scope to project.
+  await view.toggle({ label: 'Remove original after transfer (Move, auto-backed up)' })
+  await view.toggle({ label: 'Force move modified original' })
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Remove original after transfer (Move, auto-backed up)' })!
+      .props.checked,
+    true
+  )
+
+  await view.select({ label: 'Target scope' }, 'project')
+  // Switching to project MUST drop project:codex (now the disabled Source) and reset move flags.
+  assert.equal(agentBox(view, 'codex')!.disabled, true)
+  assert.equal(agentBox(view, 'codex')!.props.checked, false)
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Remove original after transfer (Move, auto-backed up)' })!
+      .props.checked,
+    false
+  )
+  assert.equal(view.find({ role: 'checkbox', label: 'Force move modified original' }), null)
+
+  // Switching to another skill resets removeSource/results/sourceRemovalMessage too.
+  await view.toggle({ label: 'Remove original after transfer (Move, auto-backed up)' })
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:universal:pdf-toolkit')!)
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Remove original after transfer (Move, auto-backed up)' })!
+      .props.checked,
+    false
+  )
+  await view.press(buttonInCard(view, 'Convert / Sync', cardKey)!)
+  assert.equal(
+    view.find({ role: 'checkbox', label: 'Remove original after transfer (Move, auto-backed up)' })!
+      .props.checked,
+    false
+  )
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('does not misclassify read-only/system secondary copies in Deployed or AgentPicker, and prevents syncing over them', async () => {
+  const base = defaultState()
+  const pdf = base.skills.find((s) => s.folder === 'pdf-toolkit')!
+  const codexPrimaryPdf = {
+    ...pdf,
+    agentId: 'codex',
+    agentLabel: 'Codex',
+    rootPath: 'C:/Users/Admin/.codex/skills',
+    skillPath: 'C:/Users/Admin/.codex/skills/pdf-toolkit',
+    readOnly: false,
+    origin: 'managed' as const,
+    contentHash: pdf.contentHash
+  }
+  const codexSystemPdf = {
+    ...pdf,
+    agentId: 'codex',
+    agentLabel: 'Codex',
+    rootPath: 'C:/Users/Admin/.codex/skills/.system',
+    skillPath: 'C:/Users/Admin/.codex/skills/.system/pdf-toolkit',
+    readOnly: true,
+    origin: 'system' as const,
+    contentHash: `${pdf.contentHash}-system-different`
+  }
+  const world = createWorld({
+    state: {
+      ...base,
+      skills: [...base.skills, codexPrimaryPdf, codexSystemPdf]
+    }
+  })
+  const { view } = await open({ world })
+
+  // Deployed summary compares ONLY writable copies (universal + codex primary are identical -> NO "(differs)")!
+  assert.ok(view.find({ text: 'Deployed: Shared (.agents), Codex' }))
+  assert.equal(view.find({ text: /Deployed:.*\(differs\)/ }), null)
+
+  // Opening Sync on global:universal:pdf-toolkit marks global:codex as Read-only/system + disabled
+  // (never misclassified as writable identical/differs, never selected by All Global Agents, never aligned).
+  await view.press(buttonInCard(view, 'Convert / Sync', 'global:universal:pdf-toolkit')!)
+  const codexBox = view.find({
+    role: 'checkbox',
+    label: 'Codex (codex) (Read-only / system)'
+  })
+  assert.ok(codexBox)
+  assert.equal(codexBox!.disabled, true)
+  assert.equal(view.find({ role: 'button', text: 'Align differing copies' }), null)
+
+  await view.press(buttonInCard(view, 'All Global Agents', 'global:universal:pdf-toolkit')!)
+  assert.equal(agentBox(view, 'codex')!.props.checked, false)
+  assert.equal(agentBox(view, 'claude')!.props.checked, true)
+  assert.equal(agentBox(view, 'cursor')!.props.checked, true)
+
+  // Opening Sync on primary global:codex:pdf-toolkit only opens ONE drawer (not the duplicate .system card).
+  const codexSyncButtons = view
+    .findAll({ role: 'button', text: 'Convert / Sync' })
+    .filter((el) => el.path.includes('skill-global:codex:pdf-toolkit'))
+  assert.equal(codexSyncButtons.length, 2)
+  await view.press(codexSyncButtons[0])
+  assert.equal(view.findAll({ text: 'Sync this skill' }).length, 1)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('Align differing copies switches cleanly when differing copies exist only in project or only in global', async () => {
+  // Case 1: Differing copy exists ONLY in project, while panel starts on global.
+  const base = defaultState()
+  const projectOnlyDiff = {
+    ...base.skills.find((s) => s.folder === 'pdf-toolkit')!,
+    scope: 'project' as const,
+    agentId: 'claude',
+    agentLabel: 'Claude',
+    rootPath:
+      'C:/Users/Admin/orca/workspaces/orca-plugin-skills-market/skills-market-v1/.claude/skills',
+    skillPath:
+      'C:/Users/Admin/orca/workspaces/orca-plugin-skills-market/skills-market-v1/.claude/skills/pdf-toolkit',
+    contentHash: 'hash-pdf-toolkit-project-diff'
+  }
+  const world1 = createWorld({
+    state: {
+      ...base,
+      skills: [...base.skills, projectOnlyDiff]
+    }
+  })
+  const run1 = await open({ world: world1 })
+  const card1 = 'global:universal:pdf-toolkit'
+  await run1.view.press(buttonInCard(run1.view, 'Convert / Sync', card1)!)
+  assert.equal(run1.view.valueOf({ label: 'Target scope' }), 'global')
+  await run1.view.select({ label: 'Conflict policy' }, 'skip')
+
+  const alignBtn1 = buttonInCard(run1.view, 'Align differing copies', card1)
+  assert.ok(alignBtn1)
+  await run1.view.press(alignBtn1!)
+
+  assert.equal(run1.view.valueOf({ label: 'Target scope' }), 'project')
+  assert.equal(run1.view.valueOf({ label: 'Conflict policy' }), 'overwrite')
+  assert.equal(agentBox(run1.view, 'claude')!.props.checked, true)
+  assert.equal(agentBox(run1.view, 'universal')!.props.checked, false)
+  assert.equal(agentBox(run1.view, 'codex')!.props.checked, false)
+  assertClean(run1.view)
+  await run1.view.unmount()
+
+  // Case 2: Differing copy exists ONLY in global, while panel is currently on project.
+  const world2 = createWorld({
+    state: {
+      ...defaultState(),
+      skills: [
+        ...defaultState().skills,
+        copyFor('pdf-toolkit', 'codex', 'Codex', '-global-diff')
+      ]
+    }
+  })
+  const run2 = await open({ world: world2 })
+  await run2.view.press(buttonInCard(run2.view, 'Convert / Sync', card1)!)
+  await run2.view.select({ label: 'Target scope' }, 'project')
+  await run2.view.select({ label: 'Conflict policy' }, 'rename')
+
+  const alignBtn2 = buttonInCard(run2.view, 'Align differing copies', card1)
+  assert.ok(alignBtn2)
+  await run2.view.press(alignBtn2!)
+
+  assert.equal(run2.view.valueOf({ label: 'Target scope' }), 'global')
+  assert.equal(run2.view.valueOf({ label: 'Conflict policy' }), 'overwrite')
+  assert.equal(agentBox(run2.view, 'codex')!.props.checked, true)
+  assert.equal(agentBox(run2.view, 'claude')!.props.checked, false)
+  assertClean(run2.view)
+  await run2.view.unmount()
+})

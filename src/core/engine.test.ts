@@ -215,6 +215,10 @@ describe('SkillsEngine isolated lifecycle', () => {
     )
     await writeSkillDir(
       path.join(homeDir, '.gemini', 'antigravity', 'skills', 'legacy-ag'),
+      '---\nname: legacy-ag\ndescription: Legacy antigravity\n---\nlegacy'
+    )
+    await writeSkillDir(
+      path.join(homeDir, '.gemini', 'antigravity', 'skills', 'legacy-ag'),
       '---\nname: legacy-ag\ndescription: Legacy antigravity\n---\nold'
     )
     await fs.writeFile(path.join(workspaceDir, 'AGENTS.md'), '# Agents\n', 'utf8')
@@ -1012,6 +1016,10 @@ describe('SkillsEngine isolated lifecycle', () => {
       path.join(homeDir, '.cursor', 'skills-cursor', 'cursor-help'),
       '---\nname: cursor-help\ndescription: Builtin cursor\n---\nsystem'
     )
+    await writeSkillDir(
+      path.join(homeDir, '.gemini', 'antigravity', 'skills', 'legacy-ag'),
+      '---\nname: legacy-ag\ndescription: Legacy antigravity\n---\nlegacy'
+    )
 
     // 1. Install into project:claude so source has a ledger entry
     const pv = await engine.previewSource({ input: srcRepo })
@@ -1048,8 +1056,19 @@ describe('SkillsEngine isolated lifecycle', () => {
         }),
       (err: unknown) => (err as { code?: string }).code === 'invalid_params'
     )
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true,
+          forceRemoveSource: 'yes' as unknown as boolean
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
 
-    // 3. Blocks removeSource on read-only/system skills BEFORE touching targets
+    // 3. Blocks removeSource on read-only/system skills (including legacy antigravity) BEFORE touching targets
     await assert.rejects(
       () =>
         engine.sync({
@@ -1070,8 +1089,19 @@ describe('SkillsEngine isolated lifecycle', () => {
         }),
       (err: unknown) => (err as { code?: string }).code === 'not_permitted'
     )
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'global', agentId: 'antigravity', folder: 'legacy-ag' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'not_permitted'
+    )
     await assert.rejects(() => fs.stat(path.join(homeDir, '.agents', 'skills', 'skill-creator')))
     await assert.rejects(() => fs.stat(path.join(homeDir, '.agents', 'skills', 'cursor-help')))
+    await assert.rejects(() => fs.stat(path.join(homeDir, '.agents', 'skills', 'legacy-ag')))
 
     // 4. Blocks removeSource on locally modified skill without forceRemoveSource BEFORE copying
     await fs.writeFile(
@@ -1209,12 +1239,56 @@ describe('SkillsEngine isolated lifecycle', () => {
     const moveBackup = moved.state.backups.find((b) => b.id === moved.sourceBackupId)
     assert.equal(moveBackup?.reason, 'move')
 
-    // 9. restoreBackup(sourceBackupId) restores moved source byte-exact
+    // Verify source ledger entry was cleanly removed from persistent storage
+    const storedLedger = (await storage.get('skills.ledger.v1')) as {
+      entries?: Record<string, unknown>
+    } | null
+    assert.equal(Boolean(storedLedger?.entries?.['project:claude:promote-me']), false)
+    assert.equal(Boolean(storedLedger?.entries?.['global:codex:promote-me']), true)
+
+    // 9. restoreBackup(sourceBackupId) restores moved source byte-exact and restores ledger entry
     const restored = await engine.restoreBackup({ backupId: moved.sourceBackupId! })
     assert.equal(restored.restored, true)
     const restoredBin = await fs.readFile(path.join(projectClaudeDir, 'assets', 'payload.bin'))
     assert.equal(Buffer.compare(restoredBin, moveBinary), 0)
     const restoredMd = await fs.readFile(path.join(projectClaudeDir, 'SKILL.md'), 'utf8')
     assert.match(restoredMd, /# Local edit/)
+    const restoredSkill = restored.state.skills.find(
+      (s) => s.scope === 'project' && s.agentId === 'claude' && s.folder === 'promote-me'
+    )
+    assert.equal(restoredSkill?.origin, 'managed')
+
+    // 10. Blocks sync/move when another agent's root resolves to the exact same directory on disk
+    const overlapSkillDir = path.join(homeDir, '.agents', 'skills', 'overlap-skill')
+    await writeSkillDir(
+      overlapSkillDir,
+      '---\nname: overlap-skill\ndescription: Overlap test\n---\n# Keep me'
+    )
+    const overlapEngine = new SkillsEngine({
+      storage,
+      getWorkspaceContext: async () => workspaceCtx,
+      listWorkspaces: async () => workspaceRows,
+      homeDir,
+      env: {
+        // Points Codex global root (~/.agents/skills) directly onto Shared (.agents) global root
+        CODEX_HOME: path.join(homeDir, '.agents'),
+        CLAUDE_CONFIG_DIR: claudeDir,
+        XDG_CONFIG_HOME: xdgConfig
+      },
+      stageParentDir: stageDir
+    })
+    try {
+      const overlapRes = await overlapEngine.sync({
+        from: { scope: 'global', agentId: 'universal', folder: 'overlap-skill' },
+        targets: [{ scope: 'global', agentId: 'codex' }],
+        conflictPolicy: 'overwrite',
+        removeSource: true
+      })
+      assert.equal(overlapRes.results[0]?.status, 'blocked')
+      assert.equal(overlapRes.sourceRemoved, false)
+      assert.ok(await fs.stat(overlapSkillDir))
+    } finally {
+      await overlapEngine.dispose()
+    }
   })
 })

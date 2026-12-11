@@ -68,12 +68,16 @@ function applyState(next: SkillsState, options?: { bumpSeq?: boolean }): void {
 
   const nextSkillsByKey = new Map<string, InstalledSkillInfo>()
   for (const sk of next.skills) {
-    nextSkillsByKey.set(skillKey(sk), sk)
+    const k = skillKey(sk)
+    const existing = nextSkillsByKey.get(k)
+    if (!existing || (existing.readOnly && !sk.readOnly)) {
+      nextSkillsByKey.set(k, sk)
+    }
   }
-  const prevHashByKey = new Map<string, string>()
+  const prevHashByPath = new Map<string, string>()
   if (prev) {
     for (const sk of prev.skills) {
-      prevHashByKey.set(skillKey(sk), sk.contentHash)
+      prevHashByPath.set(sk.skillPath, sk.contentHash)
     }
   }
 
@@ -84,13 +88,15 @@ function applyState(next: SkillsState, options?: { bumpSeq?: boolean }): void {
   let panelsChanged = false
   const nextPanels: Record<string, SkillPanelState> = {}
   for (const [k, panel] of Object.entries(currentPanels)) {
-    const sk = nextSkillsByKey.get(k)
+    const sk = next.skills.find(
+      (s) => skillKey(s) === k && s.skillPath === panel.skillPath
+    )
     if (!sk) {
       panelsChanged = true
       continue
     }
     let updated = panel
-    if (prev && prevHashByKey.get(k) !== sk.contentHash && updated.content) {
+    if (prev && prevHashByPath.get(sk.skillPath) !== sk.contentHash && updated.content) {
       updated = { ...updated, content: null }
       panelsChanged = true
     }
@@ -99,10 +105,19 @@ function applyState(next: SkillsState, options?: { bumpSeq?: boolean }): void {
         ...updated,
         scope: 'global',
         agents: defaultSyncAgents(next, sk, 'global'),
-        results: null,
-        error: null
+        removeSource: false,
+        forceRemoveSource: false,
+        ...syncReset()
       }
       panelsChanged = true
+    } else {
+      const validAgents = updated.agents.filter((agentId) =>
+        isValidSyncTarget(next, sk, updated.scope, agentId)
+      )
+      if (validAgents.length !== updated.agents.length) {
+        updated = { ...updated, agents: validAgents }
+        panelsChanged = true
+      }
     }
     nextPanels[k] = updated
   }
@@ -111,7 +126,7 @@ function applyState(next: SkillsState, options?: { bumpSeq?: boolean }): void {
   }
 
   const openSkillKey = read(openSkillPanelAtom)
-  if (openSkillKey && !nextSkillsByKey.has(openSkillKey)) {
+  if (openSkillKey && !hasOwn(nextPanels, openSkillKey)) {
     set(openSkillPanelAtom, null)
   }
 
@@ -574,17 +589,45 @@ function syncReset(): Pick<
   }
 }
 
+export function hasReadOnlyCopy(
+  state: SkillsState | null,
+  scope: SkillScope,
+  agentId: string,
+  folder: string
+): boolean {
+  if (!state) return false
+  return state.skills.some(
+    (candidate) =>
+      candidate.scope === scope &&
+      candidate.agentId === agentId &&
+      candidate.folder === folder &&
+      (candidate.readOnly || candidate.origin === 'system')
+  )
+}
+
+export function isValidSyncTarget(
+  state: SkillsState | null,
+  skill: InstalledSkillInfo,
+  scope: SkillScope,
+  agentId: string
+): boolean {
+  if (!state) return false
+  const agent = state.agents.find((entry) => entry.agentId === agentId)
+  if (!agent || !agentSupportsScope(agent, scope)) return false
+  if (scope === skill.scope && agentId === skill.agentId) return false
+  if (hasReadOnlyCopy(state, scope, agentId, skill.folder)) return false
+  return true
+}
+
 function defaultSyncAgents(
   state: SkillsState | null,
   skill: InstalledSkillInfo,
   scopeOverride?: SkillScope
 ): string[] {
   const scope = scopeOverride ?? resolveDefaultScope(state)
-  const agents = defaultAgentsFor(state, scope)
-  const filtered = agents.filter(
-    (agentId) => !(scope === skill.scope && agentId === skill.agentId)
+  return defaultAgentsFor(state, scope).filter((agentId) =>
+    isValidSyncTarget(state, skill, scope, agentId)
   )
-  return filtered.length > 0 ? filtered : agents
 }
 
 export function openSkillPanel(
@@ -595,56 +638,64 @@ export function openSkillPanel(
   const openKey = read(openSkillPanelAtom)
   const panels = read(skillPanelsAtom)
   const existing = hasOwn(panels, key) ? panels[key] : undefined
-  if (openKey === key && existing?.mode === mode) {
+  if (openKey === key && existing?.mode === mode && existing.skillPath === skill.skillPath) {
     set(openSkillPanelAtom, null)
     return
   }
   const state = read(stateAtom)
   const projectReady = state?.workspace.status === 'ready'
   const fallbackScope = resolveDefaultScope(state)
+  const samePath = existing?.skillPath === skill.skillPath
   const reusedScope: SkillScope =
-    existing && (existing.scope !== 'project' || projectReady) ? existing.scope : fallbackScope
+    samePath && existing && (existing.scope !== 'project' || projectReady)
+      ? existing.scope
+      : fallbackScope
   const reusedAgents =
-    existing && reusedScope === existing.scope
-      ? existing.agents
+    samePath && existing && reusedScope === existing.scope
+      ? existing.agents.filter((agentId) =>
+          isValidSyncTarget(state, skill, reusedScope, agentId)
+        )
       : defaultSyncAgents(state, skill, reusedScope)
 
-  const next: SkillPanelState = existing
-    ? {
-        ...existing,
-        mode,
-        busy: false,
-        error: null,
-        message: null,
-        results: null,
-        force: false,
-        removeSource: false,
-        forceRemoveSource: false,
-        sourceRemoved: false,
-        sourceBackupId: null,
-        sourceRemovalMessage: null,
-        scope: reusedScope,
-        agents: reusedAgents
-      }
-    : {
-        mode,
-        loading: false,
-        busy: false,
-        error: null,
-        content: null,
-        scope: fallbackScope,
-        agents: defaultSyncAgents(state, skill, fallbackScope),
-        policy: state?.settings.defaultConflictPolicy ?? 'overwrite',
-        force: false,
-        removeSource: false,
-        forceRemoveSource: false,
-        sourceRemoved: false,
-        sourceBackupId: null,
-        sourceRemovalMessage: null,
-        results: null,
-        message: null,
-        backupId: null
-      }
+  const next: SkillPanelState =
+    samePath && existing
+      ? {
+          ...existing,
+          mode,
+          skillPath: skill.skillPath,
+          busy: false,
+          error: null,
+          message: null,
+          results: null,
+          force: false,
+          removeSource: false,
+          forceRemoveSource: false,
+          sourceRemoved: false,
+          sourceBackupId: null,
+          sourceRemovalMessage: null,
+          scope: reusedScope,
+          agents: reusedAgents
+        }
+      : {
+          mode,
+          skillPath: skill.skillPath,
+          loading: false,
+          busy: false,
+          error: null,
+          content: null,
+          scope: fallbackScope,
+          agents: defaultSyncAgents(state, skill, fallbackScope),
+          policy: state?.settings.defaultConflictPolicy ?? 'overwrite',
+          force: false,
+          removeSource: false,
+          forceRemoveSource: false,
+          sourceRemoved: false,
+          sourceBackupId: null,
+          sourceRemovalMessage: null,
+          results: null,
+          message: null,
+          backupId: null
+        }
   update(skillPanelsAtom, (prev) => ({ ...prev, [key]: next }))
   set(openSkillPanelAtom, key)
   if (mode === 'view') {
@@ -683,18 +734,17 @@ export function setSkillScope(skill: InstalledSkillInfo, scope: SkillScope): voi
     if (!hasOwn(prev, key)) return prev
     const current = prev[key]
     if (!current) return prev
-    const supported = new Set(
-      (state?.agents ?? [])
-        .filter((agent) => agentSupportsScope(agent, scope))
-        .map((agent) => agent.agentId)
+    const kept = current.agents.filter((agentId) =>
+      isValidSyncTarget(state, skill, scope, agentId)
     )
-    const kept = current.agents.filter((agentId) => supported.has(agentId))
     return {
       ...prev,
       [key]: {
         ...current,
         scope,
         agents: kept.length > 0 ? kept : defaultSyncAgents(state, skill, scope),
+        removeSource: false,
+        forceRemoveSource: false,
         ...syncReset()
       }
     }
@@ -747,7 +797,7 @@ export function setSkillForceRemoveSource(
   skill: InstalledSkillInfo,
   forceRemoveSource: boolean
 ): void {
-  patchPanel(skillKey(skill), { forceRemoveSource, error: null })
+  patchPanel(skillKey(skill), { forceRemoveSource, ...syncReset() })
 }
 
 /* Convert presets: shape the sync draft from what is already on disk. */
@@ -761,14 +811,14 @@ export function writableAgentIds(
     .map((agent) => agent.agentId)
 }
 
-/** Every writable agent for `scope`, minus the source itself (only when scope matches). */
+/** Every writable agent for `scope`, minus the source itself and read-only/system targets. */
 function syncTargetsExcept(
   state: SkillsState | null,
   skill: InstalledSkillInfo,
   scope: SkillScope
 ): string[] {
-  return writableAgentIds(state, scope).filter(
-    (agentId) => !(scope === skill.scope && agentId === skill.agentId)
+  return writableAgentIds(state, scope).filter((agentId) =>
+    isValidSyncTarget(state, skill, scope, agentId)
   )
 }
 
@@ -776,7 +826,7 @@ export type DiffCopies = { scope: SkillScope; agents: string[] }
 
 /**
  * Writable targets that already hold `skill.folder` with a different `contentHash`,
- * searched in `global` first and then in the panel's current scope.
+ * searched in the panel's current scope first and then in the other available scope.
  */
 export function differingCopies(
   state: SkillsState | null,
@@ -784,15 +834,22 @@ export function differingCopies(
   panelScope: SkillScope
 ): DiffCopies | null {
   if (!state) return null
-  const scopes: SkillScope[] = panelScope === 'global' ? ['global'] : ['global', 'project']
+  const projectReady = state.workspace.status === 'ready'
+  const scopes: SkillScope[] =
+    panelScope === 'project'
+      ? projectReady
+        ? ['project', 'global']
+        : ['global']
+      : projectReady
+        ? ['global', 'project']
+        : ['global']
   for (const scope of scopes) {
-    const writable = new Set(writableAgentIds(state, scope))
     const agents: string[] = []
     for (const copy of state.skills) {
       if (copy.folder !== skill.folder || copy.scope !== scope) continue
+      if (copy.readOnly || copy.origin === 'system') continue
       if (copy.contentHash === skill.contentHash) continue
-      if (scope === skill.scope && copy.agentId === skill.agentId) continue
-      if (!writable.has(copy.agentId)) continue
+      if (!isValidSyncTarget(state, skill, scope, copy.agentId)) continue
       if (!agents.includes(copy.agentId)) agents.push(copy.agentId)
     }
     if (agents.length > 0) return { scope, agents }
@@ -830,7 +887,7 @@ export function presetGlobalAgents(skill: InstalledSkillInfo): void {
 /** `Shared .agents only`: global scope, the shared `universal` root only. */
 export function presetSharedGlobal(skill: InstalledSkillInfo): void {
   const state = read(stateAtom)
-  const shared = writableAgentIds(state, 'global').includes('universal')
+  const shared = isValidSyncTarget(state, skill, 'global', 'universal')
   applyPreset(skill, { scope: 'global', agents: shared ? ['universal'] : [] })
 }
 

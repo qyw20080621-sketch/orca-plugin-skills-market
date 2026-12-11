@@ -1080,6 +1080,8 @@ export class SkillsEngine {
         }).rootPath
         if (
           !writableRoot ||
+          normalizePathForComparison(sourceSkill.rootPath) !==
+            normalizePathForComparison(writableRoot) ||
           !isWithinRoot(writableRoot, sourceSkill.skillPath, { allowEqual: false }) ||
           !isWithinRoot(sourceSkill.rootPath, sourceSkill.skillPath, { allowEqual: false })
         ) {
@@ -1110,7 +1112,7 @@ export class SkillsEngine {
           {
             skillId: defaultSyncFolder,
             defaultFolder: defaultSyncFolder,
-            localOriginPath: null
+            localOriginPath: sourceSkill.skillPath
           }
         ],
         targets: input.targets,
@@ -1119,11 +1121,14 @@ export class SkillsEngine {
         fromRef: input.from
       })
 
+      const normSourceSkillPath = normalizePathForComparison(sourceSkill.skillPath)
       const includesSourceTarget = plans.some(
         (plan) =>
-          plan.scope === input.from.scope &&
-          plan.agentId === input.from.agentId &&
-          normalizeFolderKey(plan.resolvedFolder) === normalizeFolderKey(input.from.folder)
+          (plan.scope === input.from.scope &&
+            plan.agentId === input.from.agentId &&
+            normalizeFolderKey(plan.resolvedFolder) === normalizeFolderKey(input.from.folder)) ||
+          (plan.targetPath !== null &&
+            normalizePathForComparison(plan.targetPath) === normSourceSkillPath)
       )
 
       const sourceEntry = ledger.get(input.from.scope, input.from.agentId, input.from.folder)
@@ -1329,6 +1334,8 @@ export class SkillsEngine {
       }).rootPath
       if (
         !writableRoot ||
+        normalizePathForComparison(skill.rootPath) !==
+          normalizePathForComparison(writableRoot) ||
         !isWithinRoot(writableRoot, skill.skillPath, { allowEqual: false }) ||
         !isWithinRoot(skill.rootPath, skill.skillPath, { allowEqual: false })
       ) {
@@ -1405,6 +1412,8 @@ export class SkillsEngine {
       }).rootPath
       if (
         !writableRoot ||
+        normalizePathForComparison(skill.rootPath) !==
+          normalizePathForComparison(writableRoot) ||
         !isWithinRoot(writableRoot, skill.skillPath, { allowEqual: false }) ||
         !isWithinRoot(skill.rootPath, skill.skillPath, { allowEqual: false })
       ) {

@@ -621,7 +621,11 @@ export function makePlan(
   const plans: InstallPlanItem[] = []
   const existing = new Map<string, InstalledSkillInfo>()
   for (const skill of state.skills) {
-    existing.set(`${skill.scope}:${skill.agentId}:${skill.folder}`, skill)
+    const key = `${skill.scope}:${skill.agentId}:${skill.folder}`
+    const prev = existing.get(key)
+    if (!prev || skill.readOnly || skill.origin === 'system') {
+      existing.set(key, skill)
+    }
   }
   for (const skillId of options.selectedSkills) {
     for (const target of options.targets) {
@@ -645,6 +649,38 @@ export function makePlan(
         continue
       }
       const targetPath = `${root.rootPath}/${folder}`
+      if (current && (current.readOnly || current.origin === 'system')) {
+        if (options.conflictPolicy === 'rename') {
+          plans.push({
+            skillId,
+            scope: target.scope,
+            agentId: target.agentId,
+            folder,
+            resolvedFolder: `${folder}-2`,
+            action: 'rename',
+            reason: `Existing system skill preserved; installing as ${folder}-2`,
+            targetPath: `${root.rootPath}/${folder}-2`,
+            existingOrigin: current.origin,
+            drift: current.origin === 'external',
+            backupWillBeCreated: false
+          })
+        } else {
+          plans.push({
+            skillId,
+            scope: target.scope,
+            agentId: target.agentId,
+            folder,
+            resolvedFolder: folder,
+            action: 'blocked',
+            reason: 'Target is a read-only system skill',
+            targetPath,
+            existingOrigin: current.origin,
+            drift: current.origin === 'external',
+            backupWillBeCreated: false
+          })
+        }
+        continue
+      }
       if (!current) {
         plans.push({
           skillId,
@@ -744,20 +780,42 @@ export function syncResultsFor(
   state: SkillsState,
   input: { from: SkillRef; targets: InstallTarget[]; conflictPolicy: ConflictPolicy }
 ): InstallResultItem[] {
-  return makePlan(state, {
-    selectedSkills: [input.from.folder === '.system' ? 'system-skill' : input.from.folder],
-    targets: input.targets,
-    conflictPolicy: input.conflictPolicy
-  }).map((plan) => ({
-    skillId: plan.skillId,
-    scope: plan.scope,
-    agentId: plan.agentId,
-    folder: plan.folder,
-    status: statusFor(plan.action),
-    targetPath: plan.targetPath,
-    backupId: plan.action === 'overwrite' ? 'bk_sync_0008' : null,
-    message: plan.reason
-  }))
+  const syncFolder = input.from.folder === '.system' ? 'system-skill' : input.from.folder
+  return input.targets.map((target) => {
+    const folder = target.folderName ?? syncFolder
+    if (
+      target.scope === input.from.scope &&
+      target.agentId === input.from.agentId &&
+      folder === input.from.folder
+    ) {
+      const root = targetRoot(state, target)
+      return {
+        skillId: syncFolder,
+        scope: target.scope,
+        agentId: target.agentId,
+        folder,
+        status: 'skipped' as const,
+        targetPath: root.rootPath ? `${root.rootPath}/${folder}` : null,
+        backupId: null,
+        message: 'Source and target are identical'
+      }
+    }
+    const plan = makePlan(state, {
+      selectedSkills: [syncFolder],
+      targets: [target],
+      conflictPolicy: input.conflictPolicy
+    })[0]!
+    return {
+      skillId: plan.skillId,
+      scope: plan.scope,
+      agentId: plan.agentId,
+      folder: plan.resolvedFolder,
+      status: statusFor(plan.action),
+      targetPath: plan.targetPath,
+      backupId: plan.action === 'overwrite' ? 'bk_sync_0008' : null,
+      message: plan.reason
+    }
+  })
 }
 
 /**

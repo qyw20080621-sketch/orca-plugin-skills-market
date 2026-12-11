@@ -28,6 +28,7 @@ import {
   presetGlobalAgents,
   presetSharedGlobal,
   hasDifferingCopies,
+  hasReadOnlyCopy,
   runSync,
   setSkillForce,
   setSkillForceRemoveSource,
@@ -209,26 +210,40 @@ export function InstalledTab() {
 }
 
 /**
- * A compact cross-agent summary for cards whose folder is deployed in two or
- * more locations, built only from `state.skills` by folder and contentHash.
+ * A compact cross-agent summary for writable cards whose folder is deployed in two or
+ * more writable locations, built only from `state.skills` by folder and contentHash.
+ * Read-only / system secondary roots are excluded so they are never conflated with writable copies.
  */
 function deploymentSummary(
   state: SkillsState,
   skill: InstalledSkillInfo,
   lang: Lang
 ): string | null {
+  if (skill.readOnly || skill.origin === 'system') return null
   const locations = new Map<string, InstalledSkillInfo>()
+  const scopesByAgent = new Map<string, Set<SkillScope>>()
   let differs = false
   for (const copy of state.skills) {
     if (copy.folder !== skill.folder) continue
+    if (copy.readOnly || copy.origin === 'system') continue
     if (copy.contentHash !== skill.contentHash) differs = true
     const location = `${copy.scope}:${copy.agentId}`
     if (!locations.has(location)) locations.set(location, copy)
+    let scopes = scopesByAgent.get(copy.agentId)
+    if (!scopes) {
+      scopes = new Set()
+      scopesByAgent.set(copy.agentId, scopes)
+    }
+    scopes.add(copy.scope)
   }
   if (locations.size < 2) return null
   const labels: string[] = []
   for (const copy of locations.values()) {
-    if (!labels.includes(copy.agentLabel)) labels.push(copy.agentLabel)
+    const multiScope = (scopesByAgent.get(copy.agentId)?.size ?? 0) > 1
+    const label = multiScope
+      ? `${copy.agentLabel} (${tr(lang, copy.scope === 'global' ? 'global' : 'project')})`
+      : copy.agentLabel
+    if (!labels.includes(label)) labels.push(label)
   }
   const suffix = differs ? ` ${tr(lang, 'deployDiffers')}` : ''
   return `${tr(lang, 'deploySummary')}: ${labels.join(', ')}${suffix}`
@@ -322,7 +337,7 @@ function SkillCard(props: { skill: InstalledSkillInfo; state: SkillsState }) {
             )}
           </Row>
         </Row>
-        {openKey === key && panel ? (
+        {openKey === key && panel && panel.skillPath === skill.skillPath ? (
           <SkillPanelPanel skill={skill} panel={panel} state={props.state} lang={lang} />
         ) : null}
       </Stack>
@@ -420,12 +435,17 @@ function SyncPanel(props: {
       hints[agent.agentId] = { disabled: true, suffix: tr(lang, 'hintSource') }
       continue
     }
-    const copy = state.skills.find(
+    const copies = state.skills.filter(
       (candidate) =>
         candidate.scope === panel.scope &&
         candidate.agentId === agent.agentId &&
         candidate.folder === skill.folder
     )
+    if (copies.some((candidate) => candidate.readOnly || candidate.origin === 'system')) {
+      hints[agent.agentId] = { disabled: true, suffix: tr(lang, 'hintReadOnly') }
+      continue
+    }
+    const copy = copies[0]
     hints[agent.agentId] = {
       suffix: copy
         ? copy.contentHash === skill.contentHash
@@ -435,7 +455,9 @@ function SyncPanel(props: {
     }
   }
   const canAlign = hasDifferingCopies(state, skill, panel.scope)
-  const sharedDone = skill.scope === 'global' && skill.agentId === 'universal'
+  const sharedDone =
+    (skill.scope === 'global' && skill.agentId === 'universal') ||
+    hasReadOnlyCopy(state, 'global', 'universal', skill.folder)
   const moving = panel.removeSource
   const forceNeeded = moving && skill.origin === 'modified' && !panel.forceRemoveSource
   const submitDisabled = panel.busy || panel.agents.length === 0 || forceNeeded
