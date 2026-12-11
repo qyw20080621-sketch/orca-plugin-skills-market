@@ -1,73 +1,425 @@
-import { assert, mockHost, mount, test } from 'orca/testing'
+import {
+  assert,
+  mockHost,
+  mount,
+  test,
+  type MockHost,
+  type TestPanel
+} from 'orca/testing'
 import * as panel from './panel.tsx'
-import type { SkillsState } from './protocol.ts'
+import {
+  createMockRequests,
+  createWorld,
+  defaultState,
+  emptyState,
+  globalOnlyState,
+  type FixtureWorld
+} from './fixtures.ts'
 
-function makeState(skillCount: number): SkillsState {
-  return {
-    workspace: {
-      status: 'ready',
-      workspaceId: 'ws-1',
-      displayName: 'demo-repo',
-      branch: 'main',
-      path: 'C:/demo-repo',
-      hostId: 'local',
-      reason: null
-    },
-    agents: [],
-    skills: Array.from({ length: skillCount }, (_, i) => ({
-      scope: 'global',
-      agentId: 'universal',
-      agentLabel: 'Shared (.agents)',
-      folder: `skill-${i}`,
-      name: `skill-${i}`,
-      description: 'Test skill',
-      rootPath: 'C:/home/.agents/skills',
-      skillPath: `C:/home/.agents/skills/skill-${i}`,
-      origin: 'managed',
-      readOnly: false,
-      source: 'acme/skills',
-      sourceKind: 'github',
-      sourceSkillId: `skill-${i}`,
-      contentHash: 'abc',
-      installedAt: null,
-      updatedAt: null,
-      filesCount: 1,
-      totalBytes: 20,
-      frontmatter: {},
-      tags: []
-    })),
-    backups: [],
-    settings: {
-      defaultScope: 'global',
-      defaultAgents: ['universal'],
-      defaultConflictPolicy: 'overwrite',
-      maxBackups: 20
-    }
-  }
+async function open(
+  options: { world?: FixtureWorld; locale?: string } = {}
+): Promise<{ view: TestPanel; host: ReturnType<typeof mockHost>; world: FixtureWorld }> {
+  const world = options.world ?? createWorld()
+  const host = mockHost({ requests: createMockRequests(world) })
+  const view = await mount(panel, { host, locale: options.locale })
+  return { view, host, world }
 }
 
-test('renders skills count, workspace status, and refreshes on event', async () => {
-  let count = 2
-  const host = mockHost({
-    requests: {
-      'skills.getState': () => makeState(count),
-      'skills.refresh': () => makeState(count)
-    }
+function buttonInCard(
+  view: TestPanel,
+  text: string,
+  cardKey: string
+) {
+  return view
+    .findAll({ role: 'button', text })
+    .find((element) => element.path.includes(`skill-${cardKey}`))
+}
+
+function buttonInHit(
+  view: TestPanel,
+  text: string,
+  hitIndex: number
+) {
+  return view
+    .findAll({ role: 'button', text })
+    .find((element) => element.path.includes(`hit-${hitIndex}`))
+}
+
+function assertClean(view: TestPanel): void {
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+}
+
+/** `plugin.request` calls are recorded as one host method; pull out one worker name's inputs. */
+function requestInputs(host: MockHost, name: string): unknown[] {
+  return host.calls
+    .filter((call) => call.method === 'plugin.request')
+    .map((call) => call.params as { name?: string; input?: unknown })
+    .filter((params) => params.name === name)
+    .map((params) => params.input)
+}
+
+test('shows the header, count badge, workspace pill and switches language', async () => {
+  const { view } = await open({ locale: 'zh-CN' })
+
+  assert.equal(view.find({ text: '6 个技能' })?.text, '6 个技能')
+  assert.ok(view.find({ text: 'skills-market · skills-market-v1' }))
+  assert.ok(view.find({ role: 'tab', label: '已安装' }))
+  assert.ok(view.find({ role: 'tab', label: '发现' }))
+  assert.ok(view.find({ role: 'tab', label: 'Agent 与备份' }))
+  assert.ok(view.find({ role: 'button', text: '刷新' }))
+  assert.equal(view.findAll({ role: 'button', text: '查看' }).length, 6)
+  assert.ok(view.find({ label: '筛选技能' }))
+
+  await view.press({ role: 'button', text: '中/EN' })
+  assert.equal(view.find({ text: '6 skills' })?.text, '6 skills')
+  assert.ok(view.find({ role: 'tab', label: 'Installed' }))
+  assert.ok(view.find({ role: 'button', text: 'View' }))
+  assert.ok(view.find({ label: 'Filter skills' }))
+
+  await view.press({ role: 'button', text: '中/EN' })
+  assert.ok(view.find({ role: 'tab', label: '已安装' }))
+  assertClean(view)
+  await view.unmount()
+})
+
+test('stays usable in global-only mode and disables project scope with a reason', async () => {
+  const world = createWorld({ state: globalOnlyState() })
+  const { view } = await open({ world, locale: 'zh-CN' })
+
+  assert.ok(view.find({ text: '仅全局模式' }))
+  assert.equal(view.find({ text: '4 个技能' })?.text, '4 个技能')
+  assert.ok(view.find({ role: 'tab', label: '已安装' }))
+  assert.ok(view.find({ text: '未聚焦本地项目工作区，项目范围已关闭；全局技能仍可正常使用。' }))
+
+  await view.select({ type: 'Tabs' }, 'discover')
+  await view.type({ label: '搜索 skills.sh' }, 'design')
+  await view.press({ role: 'button', text: '搜索' })
+  await view.press(view.findAll({ role: 'button', text: '配置安装' })[0])
+
+  const scope = view.find({ type: 'RadioGroup', label: '目标范围' })
+  assert.ok(scope)
+  const options = scope!.props.options as Array<{ value: string; disabled?: boolean }>
+  assert.equal(options.find((option) => option.value === 'project')?.disabled, true)
+  assert.ok(view.find({ text: '项目范围需要已就绪的本地工作区。' }))
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('filters the installed inventory by scope, query and agent chips', async () => {
+  const { view } = await open()
+
+  assert.ok(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }))
+  assert.ok(view.find({ text: 'C:/Users/Admin/.agents/skills' }))
+  assert.ok(view.find({ text: 'Shared (.agents)' }))
+
+  await view.select({ label: 'Scope' }, 'project')
+  assert.ok(view.find({ text: 'Frontend Design (frontend-design)' }))
+  assert.equal(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }), null)
+
+  await view.select({ label: 'Scope' }, 'all')
+  await view.type({ label: 'Filter skills' }, 'review')
+  assert.ok(view.find({ text: 'Code Review (code-review)' }))
+  assert.equal(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }), null)
+
+  await view.type({ label: 'Filter skills' }, '', { replace: true })
+  await view.press({ role: 'button', text: 'Claude' })
+  assert.ok(view.find({ text: 'Frontend Design (frontend-design)' }))
+  assert.equal(view.find({ text: 'Code Review (code-review)' }), null)
+  assert.equal(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }), null)
+
+  await view.press({ role: 'button', text: 'All agents' })
+  assert.ok(view.find({ text: 'PDF Toolkit (pdf-toolkit)' }))
+  assertClean(view)
+  await view.unmount()
+})
+
+test('toggles an in-place SKILL.md and file preview inside the clicked card', async () => {
+  const { view, host } = await open()
+
+  const viewButtons = view.findAll({ role: 'button', text: 'View' })
+  assert.equal(viewButtons.length, 6)
+  await view.press(viewButtons[0])
+
+  assert.deepEqual(requestInputs(host, 'skills.readContent')[0], {
+    scope: 'global',
+    agentId: 'universal',
+    folder: 'pdf-toolkit'
+  })
+  const marker = view.find({ text: /pdf-toolkit-body-marker/ })
+  assert.ok(marker)
+  assert.ok(marker!.path.includes('skill-global:universal:pdf-toolkit'))
+  assert.ok(view.find({ label: 'scripts/step-2.py' }))
+  assert.ok(view.find({ text: 'SKILL.md' }))
+
+  await view.press({ role: 'button', text: 'Close' })
+  assert.equal(view.find({ text: /pdf-toolkit-body-marker/ }), null)
+  assertClean(view)
+  await view.unmount()
+})
+
+test('syncs an installed skill to selected targets with per-target results', async () => {
+  const { view, host } = await open()
+
+  const syncButton = buttonInCard(view, 'Sync', 'global:codex:code-review')
+  assert.ok(syncButton)
+  await view.press(syncButton!)
+
+  await view.select({ label: 'Target scope' }, 'project')
+  await view.select({ label: 'Conflict policy' }, 'rename')
+  await view.press({ role: 'button', text: 'Sync now' })
+
+  assert.deepEqual(requestInputs(host, 'skills.sync')[0], {
+    from: { scope: 'global', agentId: 'codex', folder: 'code-review' },
+    targets: [
+      { scope: 'project', agentId: 'universal' },
+      { scope: 'project', agentId: 'claude' }
+    ],
+    conflictPolicy: 'rename'
+  })
+  assert.equal(view.findAll({ text: 'New installation' }).length, 2)
+  assert.equal(view.findAll({ text: 'installed' }).length, 2)
+  assert.ok(view.find({ text: 'Sync results' }))
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('updates managed skills directly but gates modified skills behind force', async () => {
+  const { view, host } = await open()
+
+  const managedUpdate = buttonInCard(view, 'Update', 'global:universal:pdf-toolkit')
+  assert.ok(managedUpdate)
+  assert.equal(managedUpdate!.disabled, false)
+  await view.press(managedUpdate!)
+
+  assert.deepEqual(requestInputs(host, 'skills.update')[0], {
+    scope: 'global',
+    agentId: 'universal',
+    folder: 'pdf-toolkit',
+    force: false
+  })
+  assert.ok(view.find({ text: /Updated · backup bk_update_0009/ }))
+
+  const modifiedUpdate = buttonInCard(view, 'Update', 'global:codex:code-review')
+  assert.ok(modifiedUpdate)
+  await view.press(modifiedUpdate!)
+
+  assert.ok(view.find({ text: /This skill differs from upstream/ }))
+  const forceCheckbox = view.find({ role: 'checkbox', label: 'Force Update' })
+  assert.ok(forceCheckbox)
+  const confirmDisabled = view.find({ role: 'button', text: 'Confirm Update' })
+  assert.ok(confirmDisabled)
+  assert.equal(confirmDisabled!.disabled, true)
+
+  await view.toggle({ label: 'Force Update' })
+  await view.press({ role: 'button', text: 'Confirm Update' })
+
+  assert.deepEqual(requestInputs(host, 'skills.update')[1], {
+    scope: 'global',
+    agentId: 'codex',
+    folder: 'code-review',
+    force: true
   })
 
-  const view = await mount(panel, { host })
-  assert.equal(view.find({ role: 'status' })?.text, '2 skills')
-  assert.ok(view.find({ text: /Workspace: ready \(demo-repo\)/ }))
+  assertClean(view)
+  await view.unmount()
+})
 
-  count = 5
-  await view.press({ text: 'Refresh' })
-  assert.equal(view.find({ role: 'status' })?.text, '5 skills')
+test('hides uninstall for read-only skills and forces confirmation for modified ones', async () => {
+  const { view, host } = await open()
 
-  count = 7
+  assert.equal(view.findAll({ role: 'button', text: 'Uninstall' }).length, 4)
+  assert.equal(buttonInCard(view, 'Uninstall', 'global:codex:.system'), undefined)
+
+  const uninstall = buttonInCard(view, 'Uninstall', 'global:codex:code-review')
+  assert.ok(uninstall)
+  await view.press(uninstall!)
+
+  assert.ok(view.find({ role: 'checkbox', label: 'Force Uninstall' }))
+  const confirm = view.find({ role: 'button', text: 'Confirm Uninstall' })
+  assert.ok(confirm)
+  assert.equal(confirm!.disabled, true)
+
+  await view.toggle({ label: 'Force Uninstall' })
+  await view.press({ role: 'button', text: 'Confirm Uninstall' })
+
+  assert.deepEqual(requestInputs(host, 'skills.uninstall')[0], {
+    scope: 'global',
+    agentId: 'codex',
+    folder: 'code-review',
+    force: true
+  })
+  assert.ok(view.find({ text: /Uninstalled · backup bk_uninstall_0009/ }))
+  assert.equal(view.find({ text: '5 skills' })?.text, '5 skills')
+  assert.equal(view.find({ text: 'Code Review (code-review)' }), null)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('searches skills.sh, sorts by installs and installs a hit in place', async () => {
+  const { view, host } = await open()
+
+  await view.select({ type: 'Tabs' }, 'discover')
+  await view.type({ label: 'Search skills.sh' }, 'design')
+  await view.press({ role: 'button', text: 'Search' })
+
+  assert.deepEqual(requestInputs(host, 'skills.search')[0], {
+    query: 'design',
+    limit: 20
+  })
+  const installTexts = view
+    .findAll({ text: /^\d[\d.]*[KM]? installs$/ })
+    .map((element) => element.text)
+  assert.deepEqual(installTexts, [
+    '1.9M installs',
+    '978.6K installs',
+    '245.3K installs',
+    '42.1K installs',
+    '12.8K installs'
+  ])
+  assert.equal(view.findAll({ role: 'status', text: 'Installed' }).length, 3)
+
+  const configure = view.findAll({ role: 'button', text: 'Configure / Install' })
+  assert.equal(configure.length, 5)
+  await view.press(configure[1])
+
+  assert.deepEqual(requestInputs(host, 'skills.previewSource')[0], {
+    input: 'acme/agent-skills',
+    skillId: 'code-review'
+  })
+  const preview = view.find({ text: /code-review-preview-marker/ })
+  assert.ok(preview)
+  assert.ok(preview!.path.includes('hit-1'))
+  assert.equal(view.find({ text: /pdf-toolkit-preview-marker/ }), null)
+  assert.ok(view.find({ role: 'button', text: 'Hide' }))
+
+  await view.press({ role: 'button', text: 'Preview Plan' })
+  const planCall = requestInputs(host, 'skills.planInstall')[0] as {
+    previewId: string
+    selectedSkills: string[]
+    targets: Array<{ scope: string; agentId: string }>
+    conflictPolicy: string
+  }
+  assert.equal(planCall.previewId, 'pv_code-review')
+  assert.deepEqual(planCall.selectedSkills, ['code-review'])
+  assert.deepEqual(planCall.targets, [
+    { scope: 'global', agentId: 'universal' },
+    { scope: 'global', agentId: 'claude' }
+  ])
+  assert.equal(planCall.conflictPolicy, 'overwrite')
+  assert.equal(view.findAll({ text: 'New installation' }).length, 2)
+
+  await view.press({ role: 'button', text: 'Install' })
+  assert.equal(view.findAll({ text: 'installed' }).length, 2)
+  assert.equal(view.find({ text: '8 skills' })?.text, '8 skills')
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('manual add runs preview, plan and install inside the collapsible section', async () => {
+  const { view, host } = await open()
+  const source = 'C:\\Users\\Admin\\skills\\my-skill'
+
+  await view.select({ type: 'Tabs' }, 'discover')
+  await view.toggle({ label: 'Manual Add / Import' })
+  await view.type({ label: 'Source' }, source)
+  await view.press({ role: 'button', text: 'Preview Source' })
+
+  assert.deepEqual(requestInputs(host, 'skills.previewSource')[0], { input: source })
+  const preview = view.find({ text: /my-skill-preview-marker/ })
+  assert.ok(preview)
+  assert.ok(preview!.path.includes('manual-add'))
+  assert.ok(view.find({ text: /helper-skill-preview-marker/ }))
+
+  await view.press({ role: 'button', text: 'Preview Plan' })
+  const planCall = requestInputs(host, 'skills.planInstall')[0] as {
+    selectedSkills: string[]
+    targets: Array<{ scope: string; agentId: string }>
+  }
+  assert.deepEqual(planCall.selectedSkills, ['my-skill', 'helper-skill'])
+  assert.equal(planCall.targets.length, 2)
+  assert.equal(view.findAll({ text: 'New installation' }).length, 4)
+
+  await view.press({ role: 'button', text: 'Install' })
+  assert.equal(view.findAll({ text: 'installed' }).length, 4)
+  assert.equal(view.find({ text: '10 skills' })?.text, '10 skills')
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('shows agents, saves default preferences and restores or deletes backups', async () => {
+  const { view, host } = await open()
+
+  await view.select({ type: 'Tabs' }, 'agents')
+  assert.equal(requestInputs(host, 'skills.listBackups').length, 1)
+  assert.ok(view.find({ text: /Claude \(claude\)/ }))
+  assert.ok(view.find({ text: /C:\/Users\/Admin\/\.claude\/skills/ }))
+  assert.ok(view.find({ text: /No project workspace|workspace/ }))
+
+  await view.select({ label: 'Default scope' }, 'project')
+  await view.select({ label: 'Default conflict policy' }, 'skip')
+  await view.toggle({ label: 'Cursor (cursor)' })
+  await view.slide({ label: 'Max backups' }, 30)
+  await view.press({ role: 'button', text: 'Save settings' })
+
+  assert.deepEqual(requestInputs(host, 'skills.saveSettings')[0], {
+    defaultScope: 'project',
+    defaultAgents: ['universal', 'claude', 'cursor'],
+    defaultConflictPolicy: 'skip',
+    maxBackups: 30
+  })
+  assert.ok(view.find({ text: 'Settings saved' }))
+
+  const restoreButtons = view.findAll({ role: 'button', text: 'Restore' })
+  assert.equal(restoreButtons.length, 3)
+  await view.press(restoreButtons[0])
+  await view.toggle({ label: 'Overwrite existing folder (force)' })
+  await view.press({ role: 'button', text: 'Confirm Restore' })
+
+  assert.deepEqual(requestInputs(host, 'skills.restoreBackup')[0], {
+    backupId: 'bk_overwrite_0001',
+    force: true
+  })
+  assert.ok(view.find({ text: /Restored to/ }))
+
+  const deleteButtons = view.findAll({ role: 'button', text: 'Delete' })
+  await view.press(deleteButtons[1])
+  await view.press({ role: 'button', text: 'Confirm Delete' })
+
+  assert.deepEqual(requestInputs(host, 'skills.deleteBackup')[0], {
+    backupId: 'bk_uninstall_0002'
+  })
+  assert.ok(view.find({ text: 'Backup deleted' }))
+  assert.equal(view.findAll({ role: 'button', text: 'Restore' }).length, 2)
+
+  await view.press({ role: 'button', text: 'Reload backups' })
+  assert.equal(requestInputs(host, 'skills.listBackups').length, 2)
+
+  assertClean(view)
+  await view.unmount()
+})
+
+test('refreshes when the worker reports skills.changed', async () => {
+  const world = createWorld()
+  const { view, host } = await open({ world })
+
+  assert.equal(view.find({ text: '6 skills' })?.text, '6 skills')
+
+  world.state = { ...world.state, skills: defaultState().skills.slice(0, 5) }
   await view.post('skills.changed', { reason: 'install' })
-  assert.equal(view.find({ role: 'status' })?.text, '7 skills')
+  assert.equal(view.find({ text: '5 skills' })?.text, '5 skills')
 
-  assert.deepEqual(view.errors, [])
-  assert.deepEqual(view.refusals, [])
+  world.state = { ...world.state, skills: emptyState().skills }
+  await view.press({ role: 'button', text: 'Refresh' })
+  assert.equal(view.find({ text: '0 skills' })?.text, '0 skills')
+  assert.equal(requestInputs(host, 'skills.refresh').length, 2)
+
+  assertClean(view)
   await view.unmount()
 })
