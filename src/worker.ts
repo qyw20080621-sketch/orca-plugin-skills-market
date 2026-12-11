@@ -2,6 +2,7 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 // Side-effect-free type import so `orca/worker` and `orca` merge `PluginRequests` & `PluginPanelEvents`.
 import './protocol.ts'
 import { SkillsEngine, type SkillsEngineDeps } from './core/engine.ts'
+import { pluginError } from './core/errors.ts'
 
 let activeEngine: SkillsEngine | null = null
 let activeDisposables: Disposable[] = []
@@ -39,7 +40,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.panels.handle('skills.readContent', (input) => engine.readContent(input)),
     orca.panels.handle('skills.planInstall', (input) => engine.planInstall(input)),
     orca.panels.handle('skills.install', (input) => engine.install(input)),
-    orca.panels.handle('skills.sync', (input) => engine.sync(input)),
+    orca.panels.handle('skills.sync', (input) => {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw pluginError('invalid_params', 'Sync input must be an object')
+      }
+      const raw = input as Record<string, unknown>
+      if (raw.removeSource !== undefined && typeof raw.removeSource !== 'boolean') {
+        throw pluginError('invalid_params', 'removeSource must be a boolean')
+      }
+      if (raw.forceRemoveSource !== undefined && typeof raw.forceRemoveSource !== 'boolean') {
+        throw pluginError('invalid_params', 'forceRemoveSource must be a boolean')
+      }
+      return engine.sync({
+        from: input.from,
+        targets: input.targets,
+        conflictPolicy: input.conflictPolicy,
+        removeSource: raw.removeSource,
+        forceRemoveSource: raw.forceRemoveSource
+      })
+    }),
     orca.panels.handle('skills.uninstall', (input) => engine.uninstall(input)),
     orca.panels.handle('skills.update', (input) => engine.update(input)),
     orca.panels.handle('skills.listBackups', () => engine.listBackups()),

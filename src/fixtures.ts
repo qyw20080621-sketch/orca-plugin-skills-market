@@ -835,8 +835,13 @@ export function createMockRequests(world: FixtureWorld): MockRequests {
       from: SkillRef
       targets: InstallTarget[]
       conflictPolicy: ConflictPolicy
+      removeSource?: boolean
+      forceRemoveSource?: boolean
     }) => ({
       results: syncResultsFor(world.state, input),
+      sourceRemoved: false,
+      sourceBackupId: null,
+      sourceRemovalMessage: null,
       state: world.state
     }),
     'skills.uninstall': (input: SkillRef & { force?: boolean }) => {

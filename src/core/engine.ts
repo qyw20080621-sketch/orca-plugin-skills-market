@@ -40,6 +40,7 @@ import { pluginError } from './errors.ts'
 import { parseSkillMarkdown } from './frontmatter.ts'
 import {
   copySkillDirectory,
+  hashSkillDirectory,
   isPrototypeKey,
   isWithinRoot,
   normalizePathForComparison,
@@ -981,9 +982,25 @@ export class SkillsEngine {
     from: SkillRef
     targets: InstallTarget[]
     conflictPolicy: ConflictPolicy
-  }): Promise<{ results: InstallResultItem[]; state: SkillsState }> {
+    removeSource?: boolean
+    forceRemoveSource?: boolean
+  }): Promise<{
+    results: InstallResultItem[]
+    sourceRemoved: boolean
+    sourceBackupId: string | null
+    sourceRemovalMessage: string | null
+    state: SkillsState
+  }> {
     return this.serialize(async () => {
-      if (!input?.from || (input.from.scope !== 'global' && input.from.scope !== 'project')) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw pluginError('invalid_params', 'Sync input is required')
+      }
+      if (
+        !input.from ||
+        typeof input.from !== 'object' ||
+        Array.isArray(input.from) ||
+        (input.from.scope !== 'global' && input.from.scope !== 'project')
+      ) {
         throw pluginError('invalid_params', 'Invalid source skill reference')
       }
       assertValidAgentId(input.from.agentId)
@@ -991,8 +1008,29 @@ export class SkillsEngine {
         validateFolderName(input.from.folder)
       }
       const conflictPolicy = assertValidConflictPolicy(input.conflictPolicy)
+      if (input.removeSource !== undefined && typeof input.removeSource !== 'boolean') {
+        throw pluginError('invalid_params', 'removeSource must be a boolean')
+      }
+      if (input.forceRemoveSource !== undefined && typeof input.forceRemoveSource !== 'boolean') {
+        throw pluginError('invalid_params', 'forceRemoveSource must be a boolean')
+      }
+      const removeSource = input.removeSource === true
+      const forceRemoveSource = input.forceRemoveSource === true
+
       if (!Array.isArray(input.targets) || input.targets.length === 0) {
         throw pluginError('invalid_params', 'Select at least one sync target')
+      }
+      for (const target of input.targets) {
+        if (!target || typeof target !== 'object' || Array.isArray(target)) {
+          throw pluginError('invalid_params', 'Invalid sync target')
+        }
+        if (target.scope !== 'global' && target.scope !== 'project') {
+          throw pluginError('invalid_params', `Invalid target scope: ${String(target.scope)}`)
+        }
+        assertValidAgentId(target.agentId)
+        if (target.folderName !== undefined) {
+          validateFolderName(target.folderName)
+        }
       }
 
       const { state: initialState, ledger } = await this.computeState()
@@ -1019,6 +1057,54 @@ export class SkillsEngine {
           ? validateFolderName(sanitizedSystemName)
           : input.from.folder
 
+      const seenTargets = new Set<string>()
+      for (const target of input.targets) {
+        const targetFolder = target.folderName ?? defaultSyncFolder
+        const key = skillMapKey(target.scope, target.agentId, targetFolder)
+        if (seenTargets.has(key)) {
+          throw pluginError(
+            'invalid_params',
+            `Duplicate sync target: ${target.scope}/${target.agentId}/${targetFolder}`
+          )
+        }
+        seenTargets.add(key)
+      }
+
+      if (removeSource) {
+        if (sourceSkill.readOnly || sourceSkill.origin === 'system') {
+          throw pluginError('not_permitted', 'Cannot remove read-only or system skill source')
+        }
+        const writableRoot = this.getTargetRoot(initialState.agents, initialState.workspace, {
+          scope: sourceSkill.scope,
+          agentId: sourceSkill.agentId
+        }).rootPath
+        if (
+          !writableRoot ||
+          !isWithinRoot(writableRoot, sourceSkill.skillPath, { allowEqual: false }) ||
+          !isWithinRoot(sourceSkill.rootPath, sourceSkill.skillPath, { allowEqual: false })
+        ) {
+          throw pluginError(
+            'not_permitted',
+            'Refusing to remove source path outside writable agent skill root'
+          )
+        }
+
+        const sourceLedgerEntry = ledger.get(
+          sourceSkill.scope,
+          sourceSkill.agentId,
+          sourceSkill.folder
+        )
+        const liveHash = await hashSkillDirectory(sourceSkill.skillPath)
+        const isModified =
+          sourceLedgerEntry !== undefined && sourceLedgerEntry.contentHash !== liveHash.hash
+        if (isModified && !forceRemoveSource) {
+          throw pluginError(
+            'conflict',
+            'Source skill has local modifications (drift); pass forceRemoveSource: true to remove source'
+          )
+        }
+      }
+
       const plans = await this.buildInstallPlan({
         skillItems: [
           {
@@ -1032,6 +1118,13 @@ export class SkillsEngine {
         state: initialState,
         fromRef: input.from
       })
+
+      const includesSourceTarget = plans.some(
+        (plan) =>
+          plan.scope === input.from.scope &&
+          plan.agentId === input.from.agentId &&
+          normalizeFolderKey(plan.resolvedFolder) === normalizeFolderKey(input.from.folder)
+      )
 
       const sourceEntry = ledger.get(input.from.scope, input.from.agentId, input.from.folder)
       const results: InstallResultItem[] = []
@@ -1131,13 +1224,73 @@ export class SkillsEngine {
         }
       }
 
+      let sourceRemoved = false
+      let sourceBackupId: string | null = null
+      let sourceRemovalMessage: string | null = null
+
+      if (removeSource) {
+        const hasFailed = results.some((r) => r.status === 'failed')
+        const hasBlocked = results.some((r) => r.status === 'blocked')
+        const wroteAnyTarget = results.some(
+          (r) =>
+            r.status === 'installed' ||
+            r.status === 'overwritten' ||
+            r.status === 'renamed'
+        )
+
+        if (includesSourceTarget) {
+          sourceRemovalMessage =
+            'Source kept because the source location is included in targets'
+        } else if (hasFailed || hasBlocked) {
+          sourceRemovalMessage =
+            'Source kept because one or more targets failed or were blocked'
+        } else if (!wroteAnyTarget) {
+          sourceRemovalMessage =
+            'Source kept because all targets were skipped (no target was written)'
+        } else {
+          if (mutated) {
+            await ledger.save(this.deps.storage)
+          }
+          try {
+            const sourceBackup = await createBackupSnapshot(this.deps.storage, {
+              reason: 'move',
+              scope: sourceSkill.scope,
+              agentId: sourceSkill.agentId,
+              folder: sourceSkill.folder,
+              targetPath: sourceSkill.skillPath,
+              source: sourceSkill.source,
+              sourceKind: sourceSkill.sourceKind,
+              skillId: sourceSkill.sourceSkillId,
+              maxBackups: initialState.settings.maxBackups
+            })
+            sourceBackupId = sourceBackup.id
+            await removeDirSafe(sourceSkill.skillPath)
+            ledger.remove(sourceSkill.scope, sourceSkill.agentId, sourceSkill.folder)
+            mutated = true
+            sourceRemoved = true
+            sourceRemovalMessage = 'Source backed up and removed'
+          } catch (err) {
+            sourceRemoved = false
+            sourceRemovalMessage = `Source kept because backup or removal failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          }
+        }
+      }
+
       if (mutated) {
         await ledger.save(this.deps.storage)
-        this.notify('sync')
+        this.notify(sourceRemoved ? 'move' : 'sync')
       }
 
       const { state } = await this.computeState()
-      return { results, state }
+      return {
+        results,
+        sourceRemoved,
+        sourceBackupId,
+        sourceRemovalMessage,
+        state
+      }
     })
   }
 

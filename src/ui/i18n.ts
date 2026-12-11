@@ -188,6 +188,7 @@ const EN = {
   reasonUninstall: 'uninstall',
   reasonUpdate: 'update',
   reasonSync: 'sync',
+  reasonMove: 'move',
   reasonRestore: 'restore'
 } as const
 
@@ -361,6 +362,7 @@ const ZH: Record<StrKey, string> = {
   reasonUninstall: '卸载',
   reasonUpdate: '更新',
   reasonSync: '同步',
+  reasonMove: '移动',
   reasonRestore: '恢复'
 }
 

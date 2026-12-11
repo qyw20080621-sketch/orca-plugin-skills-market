@@ -109,6 +109,7 @@ const REASON_KEY: Record<BackupReason, StrKey> = {
   uninstall: 'reasonUninstall',
   update: 'reasonUpdate',
   sync: 'reasonSync',
+  move: 'reasonMove',
   restore: 'reasonRestore'
 }
 
@@ -117,6 +118,7 @@ const REASON_TONE: Record<BackupReason, Tone> = {
   uninstall: 'danger',
   update: 'accent',
   sync: 'neutral',
+  move: 'warning',
   restore: 'success'
 }
 

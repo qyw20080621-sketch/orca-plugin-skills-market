@@ -995,4 +995,226 @@ describe('SkillsEngine isolated lifecycle', () => {
     )
     assert.equal(installedUniversal?.origin, 'managed')
   })
+
+  test('sync move (removeSource) backs up source, removes dir & ledger, enforces drift/readOnly guards, and preserves source on failure/skip/self', async () => {
+    const moveBinary = crypto.randomBytes(48)
+    const srcRepo = path.join(tmpRoot, 'move-src-repo')
+    await writeSkillDir(
+      path.join(srcRepo, 'promote-me'),
+      '---\nname: promote-me\ndescription: Project skill to promote\n---\n# Promote v1',
+      { 'assets/payload.bin': moveBinary }
+    )
+    await writeSkillDir(
+      path.join(codexHome, 'skills', '.system', 'skill-creator'),
+      '---\nname: skill-creator\ndescription: Builtin codex\n---\nsystem'
+    )
+    await writeSkillDir(
+      path.join(homeDir, '.cursor', 'skills-cursor', 'cursor-help'),
+      '---\nname: cursor-help\ndescription: Builtin cursor\n---\nsystem'
+    )
+
+    // 1. Install into project:claude so source has a ledger entry
+    const pv = await engine.previewSource({ input: srcRepo })
+    await engine.install({
+      previewId: pv.previewId,
+      selectedSkills: ['promote-me'],
+      targets: [{ scope: 'project', agentId: 'claude' }],
+      conflictPolicy: 'overwrite'
+    })
+    const projectClaudeDir = path.join(workspaceDir, '.claude', 'skills', 'promote-me')
+    const globalUniversalDir = path.join(homeDir, '.agents', 'skills', 'promote-me')
+    const globalCodexDir = path.join(codexHome, 'skills', 'promote-me')
+
+    // 2. Rejects duplicate targets and non-boolean removeSource/forceRemoveSource
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+          targets: [
+            { scope: 'global', agentId: 'universal' },
+            { scope: 'global', agentId: 'universal' }
+          ],
+          conflictPolicy: 'overwrite'
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: 'yes' as unknown as boolean
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+
+    // 3. Blocks removeSource on read-only/system skills BEFORE touching targets
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'global', agentId: 'codex', folder: 'skill-creator' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'not_permitted'
+    )
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'global', agentId: 'cursor', folder: 'cursor-help' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'not_permitted'
+    )
+    await assert.rejects(() => fs.stat(path.join(homeDir, '.agents', 'skills', 'skill-creator')))
+    await assert.rejects(() => fs.stat(path.join(homeDir, '.agents', 'skills', 'cursor-help')))
+
+    // 4. Blocks removeSource on locally modified skill without forceRemoveSource BEFORE copying
+    await fs.writeFile(
+      path.join(projectClaudeDir, 'SKILL.md'),
+      '---\nname: promote-me\ndescription: Edited locally\n---\n# Local edit',
+      'utf8'
+    )
+    await assert.rejects(
+      () =>
+        engine.sync({
+          from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+          targets: [{ scope: 'global', agentId: 'universal' }],
+          conflictPolicy: 'overwrite',
+          removeSource: true
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'conflict'
+    )
+    await assert.rejects(() => fs.stat(globalUniversalDir))
+
+    // 5. Never deletes source if source itself is listed in targets
+    const withSelf = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+      targets: [
+        { scope: 'project', agentId: 'claude' },
+        { scope: 'global', agentId: 'universal' }
+      ],
+      conflictPolicy: 'overwrite',
+      removeSource: true,
+      forceRemoveSource: true
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(withSelf)), withSelf)
+    assert.equal(withSelf.results[0]?.status, 'skipped')
+    assert.equal(withSelf.results[1]?.status, 'installed')
+    assert.equal(withSelf.sourceRemoved, false)
+    assert.equal(withSelf.sourceBackupId, null)
+    assert.ok(withSelf.sourceRemovalMessage)
+    assert.ok(await fs.stat(projectClaudeDir))
+
+    // Only self target returns skipped and never removes source
+    const onlySelf = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+      targets: [{ scope: 'project', agentId: 'claude' }],
+      conflictPolicy: 'overwrite',
+      removeSource: true,
+      forceRemoveSource: true
+    })
+    assert.equal(onlySelf.results[0]?.status, 'skipped')
+    assert.equal(onlySelf.sourceRemoved, false)
+    assert.ok(await fs.stat(projectClaudeDir))
+
+    // 6. Keeps source intact if all targets are skipped (policy: 'skip' when target exists)
+    const allSkipped = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+      targets: [{ scope: 'global', agentId: 'universal' }],
+      conflictPolicy: 'skip',
+      removeSource: true,
+      forceRemoveSource: true
+    })
+    assert.equal(allSkipped.results[0]?.status, 'skipped')
+    assert.equal(allSkipped.sourceRemoved, false)
+    assert.equal(allSkipped.sourceBackupId, null)
+    assert.ok(allSkipped.sourceRemovalMessage)
+    assert.ok(await fs.stat(projectClaudeDir))
+
+    // 7. Keeps source intact if a target write fails or is blocked
+    await fs.mkdir(path.join(codexHome, 'skills'), { recursive: true })
+    await fs.writeFile(globalCodexDir, 'not-a-directory', 'utf8')
+    const failedTarget = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+      targets: [
+        { scope: 'global', agentId: 'universal' },
+        { scope: 'global', agentId: 'codex' }
+      ],
+      conflictPolicy: 'overwrite',
+      removeSource: true,
+      forceRemoveSource: true
+    })
+    assert.equal(failedTarget.results[0]?.status, 'overwritten')
+    assert.equal(failedTarget.results[1]?.status, 'failed')
+    assert.equal(failedTarget.sourceRemoved, false)
+    assert.equal(failedTarget.sourceBackupId, null)
+    assert.ok(failedTarget.sourceRemovalMessage)
+    assert.ok(await fs.stat(projectClaudeDir))
+    await fs.rm(globalCodexDir, { force: true })
+
+    // Keeps source intact if any target is blocked (e.g. target is a read-only system skill)
+    const blockedSrc = path.join(workspaceDir, '.claude', 'skills', 'skill-creator')
+    await writeSkillDir(
+      blockedSrc,
+      '---\nname: skill-creator\ndescription: Custom project copy\n---\n# Custom'
+    )
+    const blockedTarget = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'skill-creator' },
+      targets: [
+        { scope: 'global', agentId: 'universal' },
+        { scope: 'global', agentId: 'codex' }
+      ],
+      conflictPolicy: 'overwrite',
+      removeSource: true
+    })
+    assert.equal(blockedTarget.results[0]?.status, 'installed')
+    assert.equal(blockedTarget.results[1]?.status, 'blocked')
+    assert.equal(blockedTarget.sourceRemoved, false)
+    assert.equal(blockedTarget.sourceBackupId, null)
+    assert.ok(blockedTarget.sourceRemovalMessage)
+    assert.ok(await fs.stat(blockedSrc))
+
+    // 8. Successful move with forceRemoveSource: copies cleanly, creates 'move' backup, deletes source & ledger
+    const moved = await engine.sync({
+      from: { scope: 'project', agentId: 'claude', folder: 'promote-me' },
+      targets: [{ scope: 'global', agentId: 'codex' }],
+      conflictPolicy: 'overwrite',
+      removeSource: true,
+      forceRemoveSource: true
+    })
+    assert.deepEqual(JSON.parse(JSON.stringify(moved)), moved)
+    assert.equal(moved.results[0]?.status, 'installed')
+    assert.equal(moved.sourceRemoved, true)
+    assert.ok(moved.sourceBackupId)
+    assert.equal(changes.includes('move'), true)
+    await assert.rejects(() => fs.stat(projectClaudeDir))
+    assert.equal(
+      moved.state.skills.some(
+        (s) => s.scope === 'project' && s.agentId === 'claude' && s.folder === 'promote-me'
+      ),
+      false
+    )
+    assert.equal(
+      moved.state.skills.some(
+        (s) => s.scope === 'global' && s.agentId === 'codex' && s.folder === 'promote-me'
+      ),
+      true
+    )
+
+    const moveBackup = moved.state.backups.find((b) => b.id === moved.sourceBackupId)
+    assert.equal(moveBackup?.reason, 'move')
+
+    // 9. restoreBackup(sourceBackupId) restores moved source byte-exact
+    const restored = await engine.restoreBackup({ backupId: moved.sourceBackupId! })
+    assert.equal(restored.restored, true)
+    const restoredBin = await fs.readFile(path.join(projectClaudeDir, 'assets', 'payload.bin'))
+    assert.equal(Buffer.compare(restoredBin, moveBinary), 0)
+    const restoredMd = await fs.readFile(path.join(projectClaudeDir, 'SKILL.md'), 'utf8')
+    assert.match(restoredMd, /# Local edit/)
+  })
 })

@@ -57,7 +57,7 @@ export type InstalledSkillInfo = {
   tags: string[]
 }
 
-export type BackupReason = 'overwrite' | 'uninstall' | 'update' | 'sync' | 'restore'
+export type BackupReason = 'overwrite' | 'uninstall' | 'update' | 'sync' | 'move' | 'restore'
 
 export type BackupSummary = {
   id: string
@@ -182,6 +182,7 @@ export type SkillsChangeReason =
   | 'uninstall'
   | 'update'
   | 'sync'
+  | 'move'
   | 'restore'
   | 'workspace'
   | 'settings'
@@ -229,8 +230,16 @@ declare module 'orca' {
         from: SkillRef
         targets: InstallTarget[]
         conflictPolicy: ConflictPolicy
+        removeSource?: boolean
+        forceRemoveSource?: boolean
       }
-      output: { results: InstallResultItem[]; state: SkillsState }
+      output: {
+        results: InstallResultItem[]
+        sourceRemoved: boolean
+        sourceBackupId: string | null
+        sourceRemovalMessage: string | null
+        state: SkillsState
+      }
     }
     'skills.uninstall': {
       input: SkillRef & { force?: boolean }

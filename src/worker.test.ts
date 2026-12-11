@@ -123,12 +123,44 @@ test('worker handles full RPC contract and workspace.changed without capability 
     })
     assert.equal(content.name, 'hello-skill')
 
+    // Rejects non-boolean removeSource / forceRemoveSource over RPC
+    await assert.rejects(
+      () =>
+        worker.request('skills.sync', {
+          from: { scope: 'global', agentId: 'universal', folder: 'hello-skill' },
+          targets: [{ scope: 'global', agentId: 'codex' }],
+          conflictPolicy: 'overwrite',
+          removeSource: 'true' as unknown as boolean
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'invalid_params'
+    )
+
+    // Sync with removeSource: true moves skill to global:codex and creates 'move' backup
+    const moved = await worker.request('skills.sync', {
+      from: { scope: 'global', agentId: 'universal', folder: 'hello-skill' },
+      targets: [{ scope: 'global', agentId: 'codex' }],
+      conflictPolicy: 'overwrite',
+      removeSource: true
+    })
+    assert.equal(moved.results[0]?.status, 'installed')
+    assert.equal(moved.sourceRemoved, true)
+    assert.ok(moved.sourceBackupId)
+    assert.equal(
+      moved.state.skills.some((s) => s.scope === 'global' && s.agentId === 'codex' && s.folder === 'hello-skill'),
+      true
+    )
+    assert.equal(
+      moved.state.skills.some((s) => s.scope === 'global' && s.agentId === 'universal' && s.folder === 'hello-skill'),
+      false
+    )
+    await worker.request('skills.deleteBackup', { backupId: moved.sourceBackupId! })
+
     const saved = await worker.request('skills.saveSettings', { defaultScope: 'project' })
     assert.equal(saved.settings.defaultScope, 'project')
 
     const removed = await worker.request('skills.uninstall', {
       scope: 'global',
-      agentId: 'universal',
+      agentId: 'codex',
       folder: 'hello-skill'
     })
     assert.equal(removed.removed, true)
@@ -146,7 +178,7 @@ test('worker handles full RPC contract and workspace.changed without capability 
 
     assert.deepEqual(
       worker.posts.map((p) => (p.payload as { reason?: string }).reason),
-      ['install', 'settings', 'uninstall', 'restore', 'workspace']
+      ['install', 'move', 'settings', 'uninstall', 'restore', 'workspace']
     )
     assert.deepEqual(worker.refusals, [])
   } finally {

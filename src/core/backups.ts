@@ -49,7 +49,7 @@ type StoredBackupsIndex = {
 }
 
 const VALID_SCOPES = new Set<string>(['global', 'project'])
-const VALID_REASONS = new Set<string>(['overwrite', 'uninstall', 'update', 'sync', 'restore'])
+const VALID_REASONS = new Set<string>(['overwrite', 'uninstall', 'update', 'sync', 'move', 'restore'])
 const VALID_SOURCE_KINDS = new Set<string>(['github', 'git', 'well-known', 'local'])
 
 function payloadKey(id: string): string {
